@@ -1,6 +1,7 @@
 import type {
   EngineeringHeuristic,
   FindingStatus,
+  NumericRepMetricField,
   RepMetrics,
   SkillDocument,
   SkillRule,
@@ -24,6 +25,7 @@ export interface DeterministicFinding {
   observedMeasurement: string | null;
   basis: "pdf_rule" | "engineering_heuristic" | "insufficient_evidence";
   heuristicApplied?: string;
+  heuristicKey?: string;
   deterministicReason: string;
   uncertaintyNote: string | null;
 }
@@ -38,30 +40,172 @@ export interface DeterministicEvaluation {
 // Minimum fraction of frames with visible feet before normalizing bar drift / midfoot offset
 const MIN_FEET_VISIBLE_FRACTION = 0.5; // engineering heuristic
 
+const HUMAN_METRIC_LABELS: Record<NumericRepMetricField, string> = {
+  depthDeltaNorm: "squat depth measurement",
+  backAngleStartDeg: "starting back-angle measurement",
+  backAngleBottomDeg: "bottom back-angle measurement",
+  backAngleAscentDeg: "early-ascent back-angle measurement",
+  hipAngleBottomDeg: "bottom hip-angle measurement",
+  kneeAngleBottomDeg: "bottom knee-angle measurement",
+  backAngleAscentDeltaDeg: "early-ascent back-angle change",
+  bottomDwellSec: "bottom pause duration",
+  barVerticalDisplacementNorm: "vertical bar travel measurement",
+  barHorizontalDriftFootRatio: "horizontal bar drift measurement",
+  barMidfootOffsetFootRatio: "bar-to-midfoot alignment measurement",
+  kneeForwardOfToeFootRatio: "knee-over-toe travel measurement",
+  heelLiftNorm: "heel-lift measurement",
+  headTiltDeg: "head-tilt measurement",
+};
+
+type UncertaintyTopic =
+  | "shoulder_bottom"
+  | "shoulder_ascent"
+  | "upper_scale_collapse"
+  | "hip_or_knee_estimated"
+  | "bottom_dropout"
+  | "ankle_estimated"
+  | "depth_borderline"
+  | "depth_missing"
+  | "foot_anchor"
+  | "foot_estimated"
+  | "feet_unavailable"
+  | "bar_tracking"
+  | "heel_collapse"
+  | "heel_start"
+  | "head_tilt"
+  | "other";
+
+function classifyUncertaintyTopic(note: string): UncertaintyTopic {
+  const lower = note.toLowerCase();
+  if (lower.includes("shoulder landmark at bottom")) return "shoulder_bottom";
+  if (lower.includes("shoulder landmark was estimated at rep start") || lower.includes("early ascent")) {
+    return "shoulder_ascent";
+  }
+  if (lower.includes("lower-body scale collapse") || lower.includes("heel lift omitted")) {
+    return "heel_collapse";
+  }
+  if (lower.includes("rep-start heel")) return "heel_start";
+  if (lower.includes("anatomical scale collapse")) return "upper_scale_collapse";
+  if (lower.includes("depth is near parallel") || lower.includes("(borderline)")) {
+    return "depth_borderline";
+  }
+  if (lower.includes("hip or knee landmark missing")) return "depth_missing";
+  if (lower.includes("hip or knee landmark at bottom")) return "hip_or_knee_estimated";
+  if (lower.includes("pose dropped out during deeper bar travel")) return "bottom_dropout";
+  if (lower.includes("ankle landmark at bottom")) return "ankle_estimated";
+  if (lower.includes("bottom foot landmarks collapsed") || lower.includes("anchored midfoot")) {
+    return "foot_anchor";
+  }
+  if (lower.includes("heel or toe landmark at bottom")) return "foot_estimated";
+  if (lower.includes("feet/shoe landmarks unavailable")) return "feet_unavailable";
+  if (lower.includes("barbell tracking") || lower.includes("barbell plate tracking")) {
+    return "bar_tracking";
+  }
+  if (
+    lower.includes("ear or nose") ||
+    lower.includes("ear-to-nose") ||
+    lower.includes("head tilt omitted")
+  ) {
+    return "head_tilt";
+  }
+  return "other";
+}
+
+function getAllowedTopicsForRule(rule: SkillRule, rep: RepMetrics): Set<UncertaintyTopic> {
+  const topics = new Set<UncertaintyTopic>();
+  const req = new Set(rule.evaluationSpec.requiredLandmarks);
+
+  // Explicit topic scoping per landmark/metric so unrelated uncertainties never bleed across cards
+  if (rule.evaluationSpec.requiresBarTrack) {
+    topics.add("bar_tracking");
+    topics.add("feet_unavailable");
+  }
+  if (rule.id === "bar-over-midfoot") {
+    topics.add("foot_anchor");
+    topics.add("foot_estimated");
+  }
+  if (req.has("shoulder")) {
+    topics.add("shoulder_bottom");
+    topics.add("shoulder_ascent");
+  }
+  if (req.has("hip") || req.has("knee")) {
+    topics.add("hip_or_knee_estimated");
+    const hipOrKneeEstimated =
+      (req.has("hip") && rep.bottomLandmarkStatuses.hip !== "observed") ||
+      (req.has("knee") && rep.bottomLandmarkStatuses.knee !== "observed");
+    if (hipOrKneeEstimated) {
+      topics.add("upper_scale_collapse");
+      topics.add("bottom_dropout");
+    }
+  }
+  if (rule.evaluationSpec.rejectBorderlineDepth) {
+    topics.add("depth_borderline");
+    topics.add("depth_missing");
+    topics.add("upper_scale_collapse");
+    topics.add("bottom_dropout");
+  }
+  if (rule.id === "foot-balance-heels-flat") {
+    topics.add("heel_collapse");
+    topics.add("heel_start");
+    topics.add("foot_anchor");
+    topics.add("foot_estimated");
+  }
+  if (rule.id === "knee-forward-travel") {
+    topics.add("foot_anchor");
+    topics.add("foot_estimated");
+  }
+  if (req.has("ear") || req.has("nose")) {
+    topics.add("head_tilt");
+  }
+  if (req.has("ankle")) {
+    topics.add("ankle_estimated");
+  }
+
+  return topics;
+}
+
+function collectRelevantUncertainties(rep: RepMetrics, rule: SkillRule): string[] {
+  const allowed = getAllowedTopicsForRule(rule, rep);
+  return rep.uncertainties.filter((note) => {
+    const topic = classifyUncertaintyTopic(note);
+    return allowed.has(topic);
+  });
+}
+
 function formatNumber(n: number): string {
   const abs = Math.abs(n);
   if (abs >= 10) return n.toFixed(1);
   return Number(n.toFixed(2)).toString();
 }
 
+function compactUnit(unit: string): string {
+  return unit
+    .replace(" total horizontal range", "")
+    .replace(" from midfoot (+ forward, - behind)", " from midfoot")
+    .replace(" (+ = hip below knee)", "")
+    .replace(" upward heel rise", "")
+    .trim();
+}
+
 function formatHeuristicThreshold(h: EngineeringHeuristic): string {
+  const u = compactUnit(h.unit);
   if (h.operator === "between" && Array.isArray(h.value)) {
-    return `${h.value[0]}–${h.value[1]} ${h.unit}`;
+    return `${h.value[0]}–${h.value[1]} ${u}`;
   }
   const v = Array.isArray(h.value) ? h.value[0] : h.value;
   switch (h.operator) {
     case "gt":
-      return `> ${v} ${h.unit}`;
+      return `> ${v} ${u}`;
     case "gte":
-      return `>= ${v} ${h.unit}`;
+      return `≥ ${v} ${u}`;
     case "lt":
-      return `< ${v} ${h.unit}`;
+      return `< ${v} ${u}`;
     case "lte":
-      return `<= ${v} ${h.unit}`;
+      return `≤ ${v} ${u}`;
     case "abs_lte":
-      return `|value| <= ${v} ${h.unit}`;
+      return `|offset| ≤ ${v} ${u}`;
     default:
-      return `${v} ${h.unit}`;
+      return `${v} ${u}`;
   }
 }
 
@@ -115,41 +259,6 @@ function uniqueStrings(items: Array<string | null | undefined>): string[] {
     }
   }
   return out;
-}
-
-function collectRelevantUncertainties(rep: RepMetrics, rule: SkillRule): string[] {
-  const keywords = new Set<string>();
-  for (const lm of rule.evaluationSpec.requiredLandmarks) {
-    keywords.add(lm.toLowerCase());
-  }
-  if (rule.evaluationSpec.requiresBarTrack) {
-    keywords.add("bar");
-    keywords.add("plate");
-    keywords.add("midfoot");
-  }
-  if (rule.evaluationSpec.rejectBorderlineDepth) {
-    keywords.add("depth");
-    keywords.add("parallel");
-    keywords.add("collapse");
-  }
-  if (rule.id === "foot-balance-heels-flat") {
-    keywords.add("heel");
-    keywords.add("foot");
-    keywords.add("collapse");
-  }
-  if (rule.id === "eye-gaze-neck") {
-    keywords.add("head");
-    keywords.add("ear");
-    keywords.add("nose");
-  }
-
-  return rep.uncertainties.filter((note) => {
-    const lower = note.toLowerCase();
-    for (const kw of keywords) {
-      if (lower.includes(kw)) return true;
-    }
-    return false;
-  });
 }
 
 function makeVideoLevelCannotAssess(
@@ -272,15 +381,17 @@ function evaluateRuleForRep(
 
   // 6. Evaluate every configured engineering heuristic deterministically
   const measurementParts: string[] = [];
-  const heuristicLabels: string[] = [];
+  const heuristicPlainLabels: string[] = [];
+  const heuristicKeys: string[] = [];
   const failedChecks: string[] = [];
   const borderlineChecks: string[] = [];
 
   for (const h of spec.engineeringHeuristics) {
     const rawVal = rep[h.metricField];
+    const humanLabel = HUMAN_METRIC_LABELS[h.metricField] ?? h.metricField;
     if (typeof rawVal !== "number" || !Number.isFinite(rawVal)) {
       return buildCannotAssess(
-        `Required metric "${h.metricField}" was unavailable for Rep ${rep.repNumber}.`
+        `Required ${humanLabel} was unavailable for Rep ${rep.repNumber}.`
       );
     }
 
@@ -294,24 +405,26 @@ function evaluateRuleForRep(
       rawVal > 0
         ? "+"
         : "";
-    const formattedVal = `${signedPrefix}${formatNumber(rawVal)} ${h.unit}`;
+    const formattedVal = `${signedPrefix}${formatNumber(rawVal)} ${compactUnit(h.unit)}`;
     measurementParts.push(formattedVal);
-    heuristicLabels.push(`${h.key} (${formattedThreshold})`);
+    heuristicPlainLabels.push(formattedThreshold);
+    heuristicKeys.push(h.key);
 
     const outcome = evaluateSingleHeuristic(rawVal, h);
     if (outcome === "borderline") {
       borderlineChecks.push(
-        `${h.metricField} = ${formattedVal} is within the borderline margin of ${formattedThreshold}`
+        `${humanLabel} (${formattedVal}) is within the borderline margin of ${formattedThreshold}`
       );
     } else if (outcome === "fail") {
       failedChecks.push(
-        `${h.metricField} = ${formattedVal} did not satisfy engineering heuristic ${formattedThreshold}`
+        `${humanLabel} (${formattedVal}) exceeded heuristic limit ${formattedThreshold}`
       );
     }
   }
 
   const observedMeasurement = measurementParts.join("; ");
-  const heuristicApplied = `Engineering heuristic: ${heuristicLabels.join(" AND ")}`;
+  const heuristicApplied = `Heuristic limit: ${heuristicPlainLabels.join(" and ")}`;
+  const heuristicKey = heuristicKeys.join(", ");
 
   if (borderlineChecks.length > 0) {
     return buildCannotAssess(
@@ -340,7 +453,8 @@ function evaluateRuleForRep(
       observedMeasurement,
       basis: "engineering_heuristic",
       heuristicApplied,
-      deterministicReason: `Failed engineering heuristic check on Rep ${rep.repNumber}: ${failedChecks.join("; ")}.`,
+      heuristicKey,
+      deterministicReason: `Did not meet configured heuristic on Rep ${rep.repNumber}: ${failedChecks.join("; ")}.`,
       uncertaintyNote,
     };
   }
@@ -361,7 +475,8 @@ function evaluateRuleForRep(
     observedMeasurement,
     basis: "engineering_heuristic",
     heuristicApplied,
-    deterministicReason: `Met all configured engineering heuristic checks on Rep ${rep.repNumber} (${observedMeasurement} vs. ${heuristicLabels.join(" AND ")}).`,
+    heuristicKey,
+    deterministicReason: `Met configured heuristic on Rep ${rep.repNumber} (${observedMeasurement}; ${heuristicApplied}).`,
     uncertaintyNote,
   };
 }

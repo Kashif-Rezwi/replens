@@ -4,11 +4,31 @@ import type { AnalyzeTelemetry, AssessmentReport, Finding } from "@/lib/types";
 import type { DeterministicEvaluation, DeterministicFinding } from "@/lib/eval/evaluateRules";
 import type { LoadedSkill } from "@/lib/eval/loadSkill";
 
-// Current non-deprecated fast JSON-capable Gemini Flash model (designated successor to gemini-2.5-flash)
-const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+// Active non-deprecated Flash model chain: fast thinkingBudget:0 primary + instant failover on 400/404/503/timeout
+const DEFAULT_PRIMARY_MODEL = "gemini-3.1-flash-lite";
+const FALLBACK_MODEL_CHAIN = [
+  "gemini-3.1-flash-lite",
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+] as const;
+
+// Hard per-attempt timeout (<= 15s guardrail so hanging models fail over fast)
+const PER_ATTEMPT_TIMEOUT_MS = 10_000;
+// In-memory cooldown for models that timed out or returned 503/404 (prevents repeated timeout penalties on re-runs)
+const MODEL_COOLDOWN_MS = 5 * 60 * 1000;
+const unhealthyModelUntil = new Map<string, number>();
+// Tight output budget keeps JSON responses crisp and low-latency
+const MAX_OUTPUT_TOKENS = 1800;
+
+// Models known to support explicit thinkingBudget: 0 (others still fall back cleanly on 400)
+const MODELS_SUPPORTING_THINKING_BUDGET_ZERO = new Set([
+  "gemini-3.1-flash-lite",
+  "gemini-3.8-flash",
+]);
 
 // Published paid-tier USD rates per 1M tokens (used for transparent per-video cost estimation)
 const MODEL_PRICING_PER_MILLION: Record<string, { input: number; output: number }> = {
+  "gemini-3.1-flash-lite": { input: 0.25, output: 1.5 },
   "gemini-3.5-flash-lite": { input: 0.3, output: 2.5 },
   "gemini-3.8-flash": { input: 0.75, output: 3.75 },
 };
@@ -37,8 +57,8 @@ const LlmItemSchema = z.object({
 
 const LlmSynthesisOutputSchema = z.object({
   overallSummary: z.string().min(1),
-  keyTakeaways: z.array(z.string().min(1)).min(1).max(6),
-  items: z.array(LlmItemSchema).min(1),
+  keyTakeaways: z.array(z.string().min(1)).min(1).max(5),
+  items: z.array(LlmItemSchema),
 });
 
 function estimateCostUsd(
@@ -47,7 +67,8 @@ function estimateCostUsd(
   outputTokens: number | null
 ): number | null {
   if (inputTokens === null || outputTokens === null) return null;
-  const pricing = MODEL_PRICING_PER_MILLION[model] ?? MODEL_PRICING_PER_MILLION[DEFAULT_GEMINI_MODEL];
+  const pricing =
+    MODEL_PRICING_PER_MILLION[model] ?? MODEL_PRICING_PER_MILLION[DEFAULT_PRIMARY_MODEL];
   const cost =
     (inputTokens / 1_000_000) * pricing.input + (outputTokens / 1_000_000) * pricing.output;
   return Number(cost.toFixed(6));
@@ -55,109 +76,174 @@ function estimateCostUsd(
 
 function buildSystemInstruction(): string {
   return [
-    "You are Replens, a strict, honest barbell-squat form coaching assistant.",
-    "You receive pre-computed DETERMINISTIC evaluation findings plus verbatim standards and coaching guidance from an authoritative reference manual (Ref pp. 1–35).",
-    "HARD RULES — NEVER VIOLATE:",
-    "1. NEVER contradict, soften, or change any finding's pre-computed status (meets_standard | does_not_meet_standard | cannot_assess).",
-    "2. Ground EVERY explanation and actionableFeedback strictly in the supplied pdfStandard, coachingGuidance, citations, and deterministicReason for that exact item.",
-    "3. NEVER invent numeric thresholds or claim an engineering heuristic came from the PDF. If a heuristic was applied, clearly refer to it as an engineering heuristic, not a PDF cutoff.",
-    "4. NEVER give generic gym/squat advice that is not present in the supplied pdfStandard or coachingGuidance (e.g., do not invent mobility routines, footwear brands, or unrelated cues).",
-    "5. For cannot_assess findings, state plainly why this side-view video or tracking uncertainty prevented assessment, and give one concise, PDF-grounded check or camera-angle suggestion.",
-    "6. Write clear, encouraging, plain-English sentences understandable by a non-technical lifter. Keep each explanation to 1–2 crisp sentences and each actionableFeedback to 1–2 concrete sentences.",
-    "7. Cite exact Ref page numbers from the supplied citations naturally where helpful.",
+    "You are Replens, a concise, honest barbell-squat form coach.",
+    "You receive pre-computed DETERMINISTIC findings plus a deduplicated ruleReference map from an authoritative manual (Ref pp. 1–35).",
+    "HARD RULES:",
+    "1. NEVER contradict or alter any finding's lockedStatus (meets_standard | does_not_meet_standard | cannot_assess).",
+    "2. Ground EVERY explanation and actionableFeedback strictly in that ruleId's ruleReference (std, cue, cites) and the item's reason/obs/lim.",
+    "3. NEVER invent numeric cutoffs or claim a heuristic limit came from the PDF. Refer to heuristic limits explicitly as engineering heuristics.",
+    "4. NEVER add generic squat advice absent from ruleReference.",
+    "5. Be terse and high-signal: overallSummary = 2 crisp sentences; keyTakeaways = 2–3 short bullets; graded items = 1–2 concise sentences each; cannot_assess items = 1 crisp sentence for explanation and 1 crisp sentence for actionableFeedback (do not name a specific rep number for shared cannot_assess keys).",
+    "6. Cite Ref pages naturally from ruleReference.cites.",
   ].join("\n");
 }
 
-function buildPromptPayload(evaluation: DeterministicEvaluation, loadedSkill: LoadedSkill) {
+interface PromptFindingItem {
+  key: string;
+  reps: number[];
+  ruleId: string;
+  lockedStatus: DeterministicFinding["status"];
+  obs: string | null;
+  lim: string | null;
+  reason: string;
+}
+
+/**
+ * Builds a deduplicated prompt:
+ * - Every graded per-rep finding (`meets_standard` / `does_not_meet_standard`) gets its own per-rep synthesis key.
+ * - Repeated per-rep `cannot_assess` findings for the same ruleId are grouped into one synthesis key
+ *   so multi-rep sets don't waste output tokens generating identical caveats N times.
+ * - Video-level non-side-view rules (`repNumber === 0`) are excluded entirely (rendered deterministically at 0 tokens).
+ */
+function buildCompactPrompt(
+  evaluation: DeterministicEvaluation,
+  loadedSkill: LoadedSkill,
+  perRepFindings: DeterministicFinding[],
+  nonSideViewCount: number
+) {
   const counts = {
     meets_standard: evaluation.findings.filter((f) => f.status === "meets_standard").length,
     does_not_meet_standard: evaluation.findings.filter((f) => f.status === "does_not_meet_standard")
       .length,
-    cannot_assess: evaluation.findings.filter((f) => f.status === "cannot_assess").length,
+    cannot_assess_per_rep: perRepFindings.filter((f) => f.status === "cannot_assess").length,
+    cannot_assess_non_side_view: nonSideViewCount,
   };
 
-  // Deduplicate verbatim rule standards/guidance once per ruleId so multi-rep sets stay compact
   const ruleReference: Record<
     string,
-    { ruleName: string; citations: string[]; pdfStandard: string; coachingGuidance: string }
+    { name: string; cites: string[]; std: string; cue: string }
   > = {};
-  for (const f of evaluation.findings) {
+  for (const f of perRepFindings) {
     if (!ruleReference[f.ruleId]) {
       ruleReference[f.ruleId] = {
-        ruleName: f.ruleName,
-        citations: f.citations,
-        pdfStandard: f.pdfStandard,
-        coachingGuidance: f.coachingGuidance,
+        name: f.ruleName,
+        cites: f.citations.slice(0, 3),
+        std: f.pdfStandard,
+        cue: f.coachingGuidance,
       };
     }
   }
 
-  return {
-    exercise: loadedSkill.skill.exercise,
-    sourceDocument: loadedSkill.skill.sourceDocument,
-    repCount: evaluation.repCount,
-    statusCounts: counts,
-    disclosures: evaluation.disclosures,
-    ruleReference,
-    findingsToExplain: evaluation.findings.map((f) => ({
-      key: f.key,
-      repNumber: f.repNumber,
-      ruleId: f.ruleId,
-      sideView: f.sideView,
-      lockedStatus: f.status,
-      observedMeasurement: f.observedMeasurement,
-      basis: f.basis,
-      heuristicApplied: f.heuristicApplied ?? null,
-      deterministicReason: f.deterministicReason,
-      uncertaintyNote: f.uncertaintyNote,
-    })),
-  };
-}
+  const findingToPromptKey = new Map<string, string>();
+  const groupedCannotAssess = new Map<string, PromptFindingItem>();
+  const findingsToExplain: PromptFindingItem[] = [];
 
-function buildFallbackExplanation(f: DeterministicFinding): string {
-  return f.deterministicReason;
-}
-
-function buildFallbackFeedback(f: DeterministicFinding): string {
-  return f.coachingGuidance;
-}
-
-export async function synthesizeFeedback(
-  evaluation: DeterministicEvaluation,
-  loadedSkill: LoadedSkill
-): Promise<{ report: AssessmentReport; telemetry: AnalyzeTelemetry }> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new SynthesisError(
-      "missing_api_key",
-      "GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY to your local .env file and restart the dev server.",
-      503
-    );
+  for (const f of perRepFindings) {
+    if (f.status !== "cannot_assess") {
+      findingToPromptKey.set(f.key, f.key);
+      findingsToExplain.push({
+        key: f.key,
+        reps: [f.repNumber],
+        ruleId: f.ruleId,
+        lockedStatus: f.status,
+        obs: f.observedMeasurement,
+        lim: f.heuristicApplied ?? null,
+        reason: f.uncertaintyNote
+          ? `${f.deterministicReason} Caveat: ${f.uncertaintyNote}`
+          : f.deterministicReason,
+      });
+    } else {
+      const sharedKey = `cannot_assess:${f.ruleId}`;
+      findingToPromptKey.set(f.key, sharedKey);
+      const existing = groupedCannotAssess.get(sharedKey);
+      if (existing) {
+        existing.reps.push(f.repNumber);
+      } else {
+        const entry: PromptFindingItem = {
+          key: sharedKey,
+          reps: [f.repNumber],
+          ruleId: f.ruleId,
+          lockedStatus: "cannot_assess",
+          obs: f.observedMeasurement,
+          lim: null,
+          reason: f.uncertaintyNote ?? f.deterministicReason,
+        };
+        groupedCannotAssess.set(sharedKey, entry);
+        findingsToExplain.push(entry);
+      }
+    }
   }
 
-  const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
-  const ai = new GoogleGenAI({ apiKey });
+  const payload = {
+    exercise: loadedSkill.skill.exercise,
+    repCount: evaluation.repCount,
+    counts,
+    ruleReference,
+    findingsToExplain,
+  };
 
-  const systemInstruction = buildSystemInstruction();
-  const payload = buildPromptPayload(evaluation, loadedSkill);
-  const userPrompt = [
-    "Generate a grounded overallSummary, 2–4 concise keyTakeaways, and one item per entry in findingsToExplain (matching its exact `key`).",
-    "Input JSON:",
-    JSON.stringify(payload, null, 2),
-  ].join("\n\n");
+  return { payload, findingToPromptKey, llmItemCount: findingsToExplain.length };
+}
 
-  const startMs = Date.now();
-  let rawText = "";
-  let inputTokens: number | null = null;
-  let outputTokens: number | null = null;
+/**
+ * Purely deterministic explanation for non-side-view / video-level rules (0 LLM tokens wasted).
+ * Grounded 100% in skills/barbell-squat.json sideViewReason, citations, and coachingGuidance.
+ */
+function buildDeterministicVideoExplanation(f: DeterministicFinding): string {
+  const primaryCites = f.citations.slice(0, 2).join("; ");
+  const reason = f.uncertaintyNote ?? f.deterministicReason;
+  return `${reason} (${primaryCites}).`;
+}
+
+function isInvalidArgumentError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("INVALID_ARGUMENT") || msg.includes('"code":400') || msg.includes("status 400");
+}
+
+function parseModelList(raw?: string): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function getCandidateModels(): string[] {
+  const configured = parseModelList(process.env.GEMINI_MODEL);
+  const envFallbacks = parseModelList(process.env.GEMINI_FALLBACK_MODEL);
+  const all = Array.from(new Set([...configured, ...FALLBACK_MODEL_CHAIN, ...envFallbacks]));
+  const now = Date.now();
+  const healthy = all.filter((m) => (unhealthyModelUntil.get(m) ?? 0) <= now);
+  return healthy.length > 0 ? healthy : all;
+}
+
+async function callGeminiOnce(params: {
+  ai: GoogleGenAI;
+  model: string;
+  systemInstruction: string;
+  userPrompt: string;
+  useThinkingZero: boolean;
+}) {
+  const { ai, model, systemInstruction, userPrompt, useThinkingZero } = params;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`Timed out after ${PER_ATTEMPT_TIMEOUT_MS}ms`));
+    }, PER_ATTEMPT_TIMEOUT_MS);
+  });
 
   try {
-    const response = await ai.models.generateContent({
+    const requestPromise = ai.models.generateContent({
       model,
       contents: userPrompt,
       config: {
         systemInstruction,
         temperature: 0,
+        maxOutputTokens: MAX_OUTPUT_TOKENS,
+        abortSignal: controller.signal,
         responseMimeType: "application/json",
         responseSchema: {
           type: Type.OBJECT,
@@ -182,22 +268,120 @@ export async function synthesizeFeedback(
           },
           required: ["overallSummary", "keyTakeaways", "items"],
         },
+        ...(useThinkingZero ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },
     });
+    return await Promise.race([requestPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
-    rawText = response.text ?? "";
-    inputTokens = response.usageMetadata?.promptTokenCount ?? null;
-    outputTokens = response.usageMetadata?.candidatesTokenCount ?? null;
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : "Unknown Gemini API error";
+export interface SynthesisTimingContext {
+  loadSkillMs?: number;
+  evaluateRulesMs?: number;
+}
+
+export async function synthesizeFeedback(
+  evaluation: DeterministicEvaluation,
+  loadedSkill: LoadedSkill,
+  timing?: SynthesisTimingContext
+): Promise<{ report: AssessmentReport; telemetry: AnalyzeTelemetry }> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
     throw new SynthesisError(
-      "api_request_failed",
-      `Gemini synthesis request failed (${model}): ${detail}`,
-      502
+      "missing_api_key",
+      "GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY to your local .env file and restart the dev server.",
+      503
     );
   }
 
+  // Split: send ONLY deduplicated per-rep items to Gemini; keep non-side-view rules purely deterministic
+  const perRepFindings = evaluation.findings.filter((f) => f.repNumber > 0);
+  const deterministicOnlyFindings = evaluation.findings.filter((f) => f.repNumber === 0);
+
+  const ai = new GoogleGenAI({ apiKey });
+  const systemInstruction = buildSystemInstruction();
+  const { payload, findingToPromptKey, llmItemCount } = buildCompactPrompt(
+    evaluation,
+    loadedSkill,
+    perRepFindings,
+    deterministicOnlyFindings.length
+  );
+
+  // Compact JSON (no redundant whitespace) cuts input tokens while staying lossless
+  const userPrompt =
+    "Return JSON overallSummary, keyTakeaways, and items covering every key in findingsToExplain.\n" +
+    JSON.stringify(payload);
+
+  const candidates = getCandidateModels();
+  const startMs = Date.now();
+
+  let rawText = "";
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+  let modelUsed = candidates[0];
+  let thinkingConfigUsed = "default";
+  const attemptErrors: string[] = [];
+
+  for (const candidateModel of candidates) {
+    const tryThinkingZero = MODELS_SUPPORTING_THINKING_BUDGET_ZERO.has(candidateModel);
+
+    try {
+      const response = await callGeminiOnce({
+        ai,
+        model: candidateModel,
+        systemInstruction,
+        userPrompt,
+        useThinkingZero: tryThinkingZero,
+      });
+      rawText = response.text ?? "";
+      inputTokens = response.usageMetadata?.promptTokenCount ?? null;
+      outputTokens = response.usageMetadata?.candidatesTokenCount ?? null;
+      modelUsed = candidateModel;
+      thinkingConfigUsed = tryThinkingZero ? "thinkingBudget: 0" : "model_default (no_thoughts)";
+      break;
+    } catch (err) {
+      // Safe fallback if a model rejects thinkingConfig with HTTP 400
+      if (tryThinkingZero && isInvalidArgumentError(err)) {
+        try {
+          const retryRes = await callGeminiOnce({
+            ai,
+            model: candidateModel,
+            systemInstruction,
+            userPrompt,
+            useThinkingZero: false,
+          });
+          rawText = retryRes.text ?? "";
+          inputTokens = retryRes.usageMetadata?.promptTokenCount ?? null;
+          outputTokens = retryRes.usageMetadata?.candidatesTokenCount ?? null;
+          modelUsed = candidateModel;
+          thinkingConfigUsed = "model_default (thinkingConfig unsupported)";
+          break;
+        } catch (retryErr) {
+          unhealthyModelUntil.set(candidateModel, Date.now() + MODEL_COOLDOWN_MS);
+          attemptErrors.push(
+            `${candidateModel}: ${retryErr instanceof Error ? retryErr.message : "unknown error"}`
+          );
+          continue;
+        }
+      }
+      unhealthyModelUntil.set(candidateModel, Date.now() + MODEL_COOLDOWN_MS);
+      attemptErrors.push(
+        `${candidateModel}: ${err instanceof Error ? err.message : "unknown error"}`
+      );
+    }
+  }
+
   const latencyMs = Date.now() - startMs;
+
+  if (!rawText) {
+    throw new SynthesisError(
+      "api_request_failed",
+      `Gemini synthesis failed across active models (${attemptErrors.join(" | ").slice(0, 320)})`,
+      502
+    );
+  }
 
   let parsedOutput: z.infer<typeof LlmSynthesisOutputSchema>;
   try {
@@ -206,16 +390,20 @@ export async function synthesizeFeedback(
   } catch (err) {
     throw new SynthesisError(
       "invalid_model_output",
-      `Model returned invalid structured JSON: ${err instanceof Error ? err.message : "parse error"}`,
+      `Model (${modelUsed}) returned invalid structured JSON: ${
+        err instanceof Error ? err.message : "parse error"
+      }`,
       502
     );
   }
 
   const itemByKey = new Map(parsedOutput.items.map((item) => [item.key, item]));
 
-  // Merge LLM prose strictly onto deterministic findings (LLM cannot alter statuses/metrics/citations)
+  // Merge LLM prose strictly onto per-rep findings; render non-side-view rules deterministically (0 tokens)
   const findings: Finding[] = evaluation.findings.map((det) => {
-    const llmItem = itemByKey.get(det.key);
+    const isDeterministicOnly = det.repNumber === 0;
+    const promptKey = findingToPromptKey.get(det.key);
+    const llmItem = isDeterministicOnly || !promptKey ? undefined : itemByKey.get(promptKey);
     return {
       repNumber: det.repNumber,
       ruleId: det.ruleId,
@@ -230,8 +418,13 @@ export async function synthesizeFeedback(
       observedMeasurement: det.observedMeasurement,
       basis: det.basis,
       heuristicApplied: det.heuristicApplied,
-      explanation: llmItem?.explanation ?? buildFallbackExplanation(det),
-      actionableFeedback: llmItem?.actionableFeedback ?? buildFallbackFeedback(det),
+      heuristicKey: det.heuristicKey,
+      explanation: isDeterministicOnly
+        ? buildDeterministicVideoExplanation(det)
+        : (llmItem?.explanation ?? det.deterministicReason),
+      actionableFeedback: isDeterministicOnly
+        ? det.coachingGuidance
+        : (llmItem?.actionableFeedback ?? det.coachingGuidance),
       uncertaintyNote: det.uncertaintyNote,
     };
   });
@@ -255,11 +448,16 @@ export async function synthesizeFeedback(
   const telemetry: AnalyzeTelemetry = {
     skillVersionHash: loadedSkill.skillVersionHash,
     skillSource: loadedSkill.source,
-    modelUsed: model,
+    modelUsed,
+    thinkingConfigUsed,
     inputTokens,
     outputTokens,
-    estimatedCostUsd: estimateCostUsd(model, inputTokens, outputTokens),
+    estimatedCostUsd: estimateCostUsd(modelUsed, inputTokens, outputTokens),
+    loadSkillMs: timing?.loadSkillMs,
+    evaluateRulesMs: timing?.evaluateRulesMs,
     latencyMs,
+    llmSynthesizedCount: llmItemCount,
+    deterministicOnlyCount: deterministicOnlyFindings.length,
     rawPromptPreview: userPrompt.slice(0, 4000),
     rawModelOutput: rawText,
   };

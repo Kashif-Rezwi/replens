@@ -187,7 +187,8 @@ export interface Finding {
   frameIndex: number | null;
   observedMeasurement: string | null; // human-readable observed value + units, or null
   basis: "pdf_rule" | "engineering_heuristic" | "insufficient_evidence";
-  heuristicApplied?: string; // populated and labeled whenever basis === "engineering_heuristic"
+  heuristicApplied?: string; // clean plain-English heuristic limit whenever basis === "engineering_heuristic"
+  heuristicKey?: string; // raw snake_case skill heuristic key (for Technical Details / auditability)
   explanation: string; // LLM-synthesized at temp=0 from deterministic verdict + citation
   actionableFeedback: string; // PDF-grounded coaching cue
   uncertaintyNote: string | null; // explicit caveat (e.g., plate occlusion, borderline parallel)
@@ -207,10 +208,15 @@ export interface AnalyzeTelemetry {
   skillVersionHash: string;
   skillSource: "disk" | "session_override";
   modelUsed: string;
+  thinkingConfigUsed: string;
   inputTokens: number | null;
   outputTokens: number | null;
   estimatedCostUsd: number | null;
+  loadSkillMs?: number;
+  evaluateRulesMs?: number;
   latencyMs: number;
+  llmSynthesizedCount: number;
+  deterministicOnlyCount: number;
   rawPromptPreview: string;
   rawModelOutput: string;
 }

@@ -66,6 +66,7 @@ export default function HomePage() {
   const [report, setReport] = useState<AssessmentReport | null>(null);
   const [telemetry, setTelemetry] = useState<AnalyzeTelemetry | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [isManualRerun, setIsManualRerun] = useState(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [lastDiff, setLastDiff] = useState<RuleEditDiff | null>(null);
   const [rerunNotice, setRerunNotice] = useState<string | null>(null);
@@ -181,6 +182,7 @@ export default function HomePage() {
       analyzeAbortRef.current = controller;
 
       setIsAnalyzing(true);
+      setIsManualRerun(options.isRerun);
       setAnalyzeError(null);
       if (!options.isRerun) {
         setLastDiff(null);
@@ -237,19 +239,23 @@ export default function HomePage() {
       } finally {
         if (analyzeAbortRef.current === controller) {
           setIsAnalyzing(false);
+          setIsManualRerun(false);
         }
       }
     },
     []
   );
 
-  // Auto-run /api/analyze once Slice 2 VideoMetrics are computed (or recomputed after 1-click plate seed)
+  // Auto-run /api/analyze once Slice 2 VideoMetrics are computed (cancels stale requests cleanly on Strict Mode / re-seed)
   useEffect(() => {
     if (!analysis) return;
     void runServerAnalysis(analysis.metrics, {
       isRerun: false,
       overrideJson: skillOverrideRef.current,
     });
+    return () => {
+      analyzeAbortRef.current?.abort();
+    };
   }, [analysis, runServerAnalysis]);
 
   const handleRerunFromDisk = () => {
@@ -277,6 +283,23 @@ export default function HomePage() {
     setExternalSeekRequest({ timeSec, nonce: Date.now() });
     playerSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
   };
+
+  const heuristicKeysSummary = useMemo(() => {
+    if (!report) return [];
+    const seen = new Set<string>();
+    const out: Array<{ ruleId: string; heuristicKey: string; heuristicApplied: string }> = [];
+    for (const f of report.findings) {
+      if (f.heuristicKey && f.heuristicApplied && !seen.has(`${f.ruleId}:${f.heuristicKey}`)) {
+        seen.add(`${f.ruleId}:${f.heuristicKey}`);
+        out.push({
+          ruleId: f.ruleId,
+          heuristicKey: f.heuristicKey,
+          heuristicApplied: f.heuristicApplied,
+        });
+      }
+    }
+    return out;
+  }, [report]);
 
   return (
     <main className="mx-auto max-w-4xl px-4 pt-8 pb-20 sm:px-6">
@@ -317,6 +340,7 @@ export default function HomePage() {
                 barTracking={analysis.barTracking}
                 metrics={analysis.metrics}
                 analyzeTelemetry={telemetry}
+                heuristicKeysSummary={heuristicKeysSummary}
                 externalSeekRequest={externalSeekRequest}
                 onManualPlateSeed={setManualSeed}
                 onResetPlateSeed={() => setManualSeed(undefined)}
@@ -327,6 +351,7 @@ export default function HomePage() {
               report={report}
               telemetry={telemetry}
               isAnalyzing={isAnalyzing}
+              isManualRerun={isManualRerun}
               error={analyzeError}
               lastDiff={lastDiff}
               rerunNotice={rerunNotice}

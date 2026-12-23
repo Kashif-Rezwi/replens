@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import type { AnalyzeApiResponse } from "@/lib/types";
@@ -87,6 +88,7 @@ export async function POST(request: Request) {
     );
   }
 
+  const tLoadStart = performance.now();
   let loadedSkill: LoadedSkill;
   try {
     loadedSkill =
@@ -105,13 +107,19 @@ export async function POST(request: Request) {
       { status: 400 }
     );
   }
+  const loadSkillMs = Number((performance.now() - tLoadStart).toFixed(2));
 
   // 1. Deterministic TypeScript rule grading (statuses locked here)
+  const tEvalStart = performance.now();
   const evaluation = evaluateRules(parsedReq.data.metrics, loadedSkill.skill);
+  const evaluateRulesMs = Number((performance.now() - tEvalStart).toFixed(2));
 
-  // 2. Grounded LLM synthesis at temperature=0 (prose & PDF-cited coaching only)
+  // 2. Grounded LLM synthesis at temperature=0 (per-rep prose & PDF-cited coaching only)
   try {
-    const { report, telemetry } = await synthesizeFeedback(evaluation, loadedSkill);
+    const { report, telemetry } = await synthesizeFeedback(evaluation, loadedSkill, {
+      loadSkillMs,
+      evaluateRulesMs,
+    });
     const responsePayload: AnalyzeApiResponse = {
       report,
       telemetry,

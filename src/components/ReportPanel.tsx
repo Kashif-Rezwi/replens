@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   AnalyzeTelemetry,
   AssessmentReport,
@@ -13,6 +13,7 @@ interface ReportPanelProps {
   report: AssessmentReport | null;
   telemetry: AnalyzeTelemetry | null;
   isAnalyzing: boolean;
+  isManualRerun: boolean;
   error: string | null;
   lastDiff: RuleEditDiff | null;
   rerunNotice: string | null;
@@ -56,6 +57,107 @@ function statusSortRank(status: FindingStatus): number {
   return 2;
 }
 
+const LOADING_STAGES = [
+  "Loading skill JSON",
+  "Grading metrics",
+  "Writing PDF-cited cues",
+] as const;
+
+function getStageIndex(elapsedSec: number): number {
+  if (elapsedSec < 0.35) return 0;
+  if (elapsedSec < 0.9) return 1;
+  return 2;
+}
+
+function ReportLoadingSkeleton({ elapsedSec }: { elapsedSec: number }) {
+  const stageIdx = getStageIndex(elapsedSec);
+
+  return (
+    <div className="space-y-5" aria-live="polite" aria-busy="true">
+      {/* Subtle stage progression + elapsed timer */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/70 px-4 py-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          {LOADING_STAGES.map((stage, idx) => {
+            const active = idx === stageIdx;
+            const done = idx < stageIdx;
+            return (
+              <span key={stage} className="inline-flex items-center gap-1.5">
+                {idx > 0 && <span className="text-zinc-600">→</span>}
+                <span
+                  className={
+                    active
+                      ? "font-medium text-emerald-300"
+                      : done
+                        ? "text-zinc-300"
+                        : "text-zinc-500"
+                  }
+                >
+                  {active && (
+                    <span className="mr-1.5 inline-block h-1.5 w-1.5 animate-ping rounded-full bg-emerald-400 align-middle" />
+                  )}
+                  {stage}
+                </span>
+              </span>
+            );
+          })}
+        </div>
+        <span className="font-mono text-[11px] text-zinc-400">{elapsedSec.toFixed(1)}s</span>
+      </div>
+
+      {/* Overall Summary shimmer skeleton */}
+      <div className="animate-pulse rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="h-5 w-36 rounded bg-zinc-800" />
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="h-6 w-28 rounded-full bg-zinc-800" />
+            <div className="h-6 w-28 rounded-full bg-zinc-800" />
+            <div className="h-6 w-32 rounded-full bg-zinc-800" />
+          </div>
+        </div>
+        <div className="space-y-2">
+          <div className="h-3.5 w-full rounded bg-zinc-800/80" />
+          <div className="h-3.5 w-11/12 rounded bg-zinc-800/80" />
+          <div className="h-3.5 w-4/5 rounded bg-zinc-800/60" />
+        </div>
+        <div className="space-y-2 pt-1">
+          <div className="h-3 w-3/4 rounded bg-zinc-800/60" />
+          <div className="h-3 w-2/3 rounded bg-zinc-800/60" />
+        </div>
+      </div>
+
+      {/* 3 Finding card skeletons */}
+      <div className="space-y-3">
+        {[0, 1, 2].map((idx) => (
+          <div
+            key={idx}
+            className="animate-pulse rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="h-5 w-11 rounded bg-zinc-800" />
+                <div className="h-4 w-48 rounded bg-zinc-800" />
+              </div>
+              <div className="h-5 w-28 rounded-full bg-zinc-800" />
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <div className="h-4 w-32 rounded bg-zinc-800/70" />
+                <div className="h-4 w-36 rounded bg-zinc-800/70" />
+              </div>
+              <div className="h-6 w-32 rounded-md bg-zinc-800/80" />
+            </div>
+            <div className="space-y-2 pt-1">
+              <div className="h-3.5 w-full rounded bg-zinc-800/70" />
+              <div className="h-3.5 w-5/6 rounded bg-zinc-800/60" />
+            </div>
+            <div className="h-10 w-full rounded-lg bg-zinc-950/60 border border-zinc-800/70" />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function FindingCard({
   finding,
   onSeekToTimestamp,
@@ -68,19 +170,28 @@ function FindingCard({
 
   return (
     <article className={`rounded-xl border bg-zinc-900/60 p-4 space-y-3 ${meta.borderClass}`}>
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
+      {/* Row 1: Rep badge + Rule title on left; Status pill pinned right */}
+      <div className="space-y-2">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             {finding.repNumber > 0 && (
-              <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+              <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
                 Rep {finding.repNumber}
               </span>
             )}
             <h4 className="text-sm font-semibold text-zinc-100">{finding.ruleName}</h4>
           </div>
+          <span
+            className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${meta.pillClass}`}
+          >
+            {meta.label}
+          </span>
+        </div>
 
+        {/* Row 2: Citations + inline View standard quote on left; Jump-to-frame chip pinned right */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
-            {finding.citations.slice(0, 3).map((cite) => (
+            {finding.citations.slice(0, 2).map((cite) => (
               <span
                 key={cite}
                 className="rounded border border-zinc-800 bg-zinc-950/70 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
@@ -88,37 +199,30 @@ function FindingCard({
                 {cite}
               </span>
             ))}
-            {finding.citations.length > 3 && (
+            {finding.citations.length > 2 && (
               <span className="font-mono text-[10px] text-zinc-500">
-                +{finding.citations.length - 3} more
+                +{finding.citations.length - 2} more
               </span>
             )}
             <button
               type="button"
               onClick={() => setQuoteOpen((v) => !v)}
-              className="text-[11px] text-sky-400 underline-offset-2 hover:underline"
+              className="whitespace-nowrap text-[11px] text-sky-400 underline-offset-2 hover:underline"
             >
               {quoteOpen ? "Hide standard quote" : "View standard quote"}
             </button>
           </div>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
           {finding.timestampSec !== null && (
             <button
               type="button"
               onClick={() => onSeekToTimestamp(finding.timestampSec!)}
-              className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 font-mono text-[11px] text-sky-300 transition hover:bg-sky-500/20"
+              className="shrink-0 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 font-mono text-[11px] text-sky-300 transition hover:bg-sky-500/20"
             >
               Jump to {finding.timestampSec.toFixed(2)}s
               {finding.frameIndex !== null ? ` · #${finding.frameIndex}` : ""}
             </button>
           )}
-          <span
-            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${meta.pillClass}`}
-          >
-            {meta.label}
-          </span>
         </div>
       </div>
 
@@ -135,16 +239,15 @@ function FindingCard({
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-xs">
           <span className="text-zinc-400">Observed:</span>
           <span className="font-mono text-zinc-100">{finding.observedMeasurement}</span>
-          {finding.basis === "engineering_heuristic" && (
+          {finding.basis === "engineering_heuristic" && finding.heuristicApplied && (
             <span
-              title={finding.heuristicApplied}
-              className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-300"
+              title={
+                finding.heuristicKey
+                  ? `Skill heuristic key: ${finding.heuristicKey}`
+                  : undefined
+              }
+              className="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-300"
             >
-              Engineering heuristic
-            </span>
-          )}
-          {finding.heuristicApplied && (
-            <span className="w-full font-mono text-[11px] text-zinc-500">
               {finding.heuristicApplied}
             </span>
           )}
@@ -172,6 +275,7 @@ export function ReportPanel({
   report,
   telemetry,
   isAnalyzing,
+  isManualRerun,
   error,
   lastDiff,
   rerunNotice,
@@ -187,6 +291,21 @@ export function ReportPanel({
   const [overrideText, setOverrideText] = useState("");
   const [overrideLoading, setOverrideLoading] = useState(false);
   const [overrideError, setOverrideError] = useState<string | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  // Live elapsed timer while /api/analyze is in flight
+  useEffect(() => {
+    if (!isAnalyzing) {
+      setElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    setElapsedSec(0);
+    const id = window.setInterval(() => {
+      setElapsedSec((Date.now() - start) / 1000);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [isAnalyzing]);
 
   const perRepFindings = useMemo(
     () => (report ? report.findings.filter((f) => f.repNumber > 0) : []),
@@ -199,8 +318,7 @@ export function ReportPanel({
   );
 
   const repNumbers = useMemo(() => {
-    const nums = Array.from(new Set(perRepFindings.map((f) => f.repNumber))).sort((a, b) => a - b);
-    return nums;
+    return Array.from(new Set(perRepFindings.map((f) => f.repNumber))).sort((a, b) => a - b);
   }, [perRepFindings]);
 
   const activeRepFilter: number | "all" =
@@ -221,12 +339,18 @@ export function ReportPanel({
 
   const counts = useMemo(() => {
     const all = report?.findings ?? [];
+    const perRepCannotAssess = perRepFindings.filter((f) => f.status === "cannot_assess").length;
+    const videoCannotAssess = nonAssessableVideoFindings.filter(
+      (f) => f.status === "cannot_assess"
+    ).length;
     return {
       meets: all.filter((f) => f.status === "meets_standard").length,
       doesNotMeet: all.filter((f) => f.status === "does_not_meet_standard").length,
       cannotAssess: all.filter((f) => f.status === "cannot_assess").length,
+      perRepCannotAssess,
+      videoCannotAssess,
     };
-  }, [report]);
+  }, [report, perRepFindings, nonAssessableVideoFindings]);
 
   const handleOpenOverride = async () => {
     const nextOpen = !overrideOpen;
@@ -262,6 +386,17 @@ export function ReportPanel({
     onApplySkillOverride(overrideText);
   };
 
+  // Exact button copy based on lifecycle state
+  const actionButtonLabel = isAnalyzing
+    ? report || isManualRerun
+      ? "Updating…"
+      : "Analyzing…"
+    : error && !report
+      ? "Retry Assessment"
+      : "Re-run with latest rules";
+
+  const showUpdatingOverlay = isAnalyzing && Boolean(report);
+
   return (
     <section className="space-y-4">
       {/* Header & live rule-edit controls */}
@@ -289,9 +424,15 @@ export function ReportPanel({
             type="button"
             disabled={isAnalyzing}
             onClick={onRerunFromDisk}
-            className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-60"
           >
-            {isAnalyzing ? "Re-running…" : "Re-run Assessment (Cached Metrics)"}
+            {isAnalyzing && (
+              <span
+                aria-hidden="true"
+                className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-emerald-300/30 border-t-emerald-300"
+              />
+            )}
+            <span>{actionButtonLabel}</span>
           </button>
           <button
             type="button"
@@ -319,7 +460,7 @@ export function ReportPanel({
                 Edit a heuristic threshold or{" "}
                 <code className="text-zinc-300">sideView</code> flag here for read-only hosts, or
                 edit <code className="text-zinc-300">skills/barbell-squat.json</code> directly on
-                disk and click <strong className="text-zinc-200">Re-run Assessment</strong>.
+                disk and click <strong className="text-zinc-200">Re-run with latest rules</strong>.
               </p>
             </div>
             {skillOverrideActive && (
@@ -345,9 +486,7 @@ export function ReportPanel({
             />
           )}
 
-          {overrideError && (
-            <p className="text-xs text-rose-300">{overrideError}</p>
-          )}
+          {overrideError && <p className="text-xs text-rose-300">{overrideError}</p>}
 
           <div className="flex items-center justify-end gap-2">
             <button
@@ -358,6 +497,23 @@ export function ReportPanel({
             >
               Apply Override &amp; Re-run
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Subtle top progress bar when updating an already-visible report */}
+      {showUpdatingOverlay && (
+        <div className="overflow-hidden rounded-lg border border-emerald-500/30 bg-zinc-900/90">
+          <div className="h-1 w-full bg-zinc-800 overflow-hidden">
+            <div className="h-full w-2/3 animate-pulse bg-emerald-400/80" />
+          </div>
+          <div className="flex items-center justify-between px-3 py-1.5 text-xs text-emerald-200">
+            <span>
+              {LOADING_STAGES[getStageIndex(elapsedSec)]} (cached metrics — no video re-tracking)…
+            </span>
+            <span className="font-mono text-[11px] text-emerald-300/80">
+              {elapsedSec.toFixed(1)}s
+            </span>
           </div>
         </div>
       )}
@@ -409,17 +565,8 @@ export function ReportPanel({
         </div>
       )}
 
-      {/* Loading state */}
-      {isAnalyzing && !report && (
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-6 text-center space-y-2">
-          <div className="text-sm font-medium text-zinc-100">
-            Evaluating reps against skills/barbell-squat.json…
-          </div>
-          <p className="text-xs text-zinc-400">
-            Computing deterministic rule statuses first, then synthesizing PDF-cited coaching notes.
-          </p>
-        </div>
-      )}
+      {/* Initial loading shimmer skeleton (only when no report is visible yet) */}
+      {isAnalyzing && !report && <ReportLoadingSkeleton elapsedSec={elapsedSec} />}
 
       {/* Error state */}
       {error && (
@@ -431,7 +578,7 @@ export function ReportPanel({
               onClick={onRerunFromDisk}
               className="rounded border border-rose-400/40 bg-rose-500/20 px-2.5 py-1 text-xs text-rose-100 hover:bg-rose-500/30"
             >
-              Retry Analysis
+              Retry Assessment
             </button>
           </div>
           <p className="text-xs leading-relaxed text-rose-200/90">{error}</p>
@@ -442,23 +589,34 @@ export function ReportPanel({
         </div>
       )}
 
-      {/* Report content */}
+      {/* Report content (stays visible & dimmed during manual re-runs so scroll holds cleanly) */}
       {report && (
-        <div className="space-y-6">
+        <div
+          className={`space-y-6 transition-opacity duration-200 ${
+            showUpdatingOverlay ? "pointer-events-none opacity-60" : "opacity-100"
+          }`}
+        >
           {/* Overall Summary */}
           <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <h3 className="text-base font-semibold text-zinc-100">Overall Summary</h3>
-              <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="flex flex-wrap items-start gap-2 text-xs">
                 <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 font-medium text-emerald-300">
                   {counts.meets} Meets standard
                 </span>
                 <span className="rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 font-medium text-rose-300">
                   {counts.doesNotMeet} Does not meet
                 </span>
-                <span className="rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 font-medium text-amber-300">
-                  {counts.cannotAssess} Cannot assess
-                </span>
+                <div className="flex flex-col items-end gap-0.5">
+                  <span className="rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 font-medium text-amber-300">
+                    {counts.cannotAssess} Cannot assess
+                  </span>
+                  {counts.cannotAssess > 0 && (
+                    <span className="pr-1 text-[10px] text-zinc-500">
+                      ({counts.perRepCannotAssess} per-rep · {counts.videoCannotAssess} non-side-view)
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
 

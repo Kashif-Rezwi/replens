@@ -25,6 +25,7 @@ interface AnnotatedPlayerProps {
   barTracking: BarTrackingResult;
   metrics: VideoMetrics;
   analyzeTelemetry?: AnalyzeTelemetry | null;
+  heuristicKeysSummary?: Array<{ ruleId: string; heuristicKey: string; heuristicApplied: string }>;
   externalSeekRequest?: { timeSec: number; nonce: number } | null;
   onManualPlateSeed: (seed: ManualPlateSeed) => void;
   onResetPlateSeed: () => void;
@@ -146,6 +147,7 @@ export function AnnotatedPlayer({
   barTracking,
   metrics,
   analyzeTelemetry,
+  heuristicKeysSummary,
   externalSeekRequest,
   onManualPlateSeed,
   onResetPlateSeed,
@@ -969,8 +971,29 @@ export function AnnotatedPlayer({
                       ? `$${analyzeTelemetry.estimatedCostUsd.toFixed(5)}`
                       : "—"}
                   </span>
-                  <span>Latency: {analyzeTelemetry.latencyMs} ms</span>
+                  <span>
+                    Latency: {analyzeTelemetry.latencyMs} ms
+                    {analyzeTelemetry.loadSkillMs !== undefined &&
+                      analyzeTelemetry.evaluateRulesMs !== undefined &&
+                      ` (skill ${analyzeTelemetry.loadSkillMs} ms · eval ${analyzeTelemetry.evaluateRulesMs} ms)`}
+                  </span>
+                  <span>Thinking: {analyzeTelemetry.thinkingConfigUsed}</span>
+                  <span>
+                    Items: {analyzeTelemetry.llmSynthesizedCount} LLM +{" "}
+                    {analyzeTelemetry.deterministicOnlyCount} deterministic
+                  </span>
                 </div>
+                {heuristicKeysSummary && heuristicKeysSummary.length > 0 && (
+                  <div className="rounded border border-zinc-800/80 bg-zinc-950/80 p-2 text-[10px] text-zinc-400">
+                    <div className="mb-1 text-zinc-300">Active skill heuristic keys:</div>
+                    {heuristicKeysSummary.map((h) => (
+                      <div key={`${h.ruleId}:${h.heuristicKey}`}>
+                        {h.ruleId} → <span className="text-sky-300">{h.heuristicKey}</span> (
+                        {h.heuristicApplied})
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <details className="rounded border border-zinc-800/80 bg-zinc-950/80 p-2">
                   <summary className="cursor-pointer text-zinc-300">
                     Raw LLM Input Prompt Preview
