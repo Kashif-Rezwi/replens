@@ -1,0 +1,461 @@
+{
+  "skillId": "barbell-squat",
+  "exercise": "Barbell Squat (Low-Bar Back Squat)",
+  "version": "1.0.0",
+  "sourceDocument": "The Squat — Reference Manual (Ref pp. 1–35)",
+  "pageMappingNote": "Ref page = Combined PDF page - 3 (Ref pp. 1–35 correspond to Combined PDF pp. 4–38). Reference pages have no printed page numbers; cite named headings and Figure 2-X.",
+  "excludedNonFormItems": [
+    {
+      "item": "Chalking hands before gripping the bar",
+      "refPages": [26],
+      "reason": "Equipment/preparation guidance rather than a movement form criterion."
+    },
+    {
+      "item": "Starting with an empty bar during first-session learning",
+      "refPages": [27, 32],
+      "reason": "Novice progression protocol rather than a form standard across loaded sets."
+    },
+    {
+      "item": "Performing sets of five reps",
+      "refPages": [33],
+      "reason": "Workout programming guideline rather than a rep-mechanics criterion."
+    },
+    {
+      "item": "Weight jump increments between sets (10–15 lb / 20–30 lb)",
+      "refPages": [33],
+      "reason": "Session loading progression rather than observable single-set form."
+    }
+  ],
+  "rules": [
+    {
+      "id": "squat-depth",
+      "name": "Full Squat Depth (Below Parallel)",
+      "category": "depth",
+      "citations": [
+        { "refPage": 2, "section": "The Squat", "figure": "Figure 2-1" },
+        { "refPage": 15, "section": "Squat Depth – Safety and Importance" },
+        { "refPage": 17, "section": "Squat Depth – Safety and Importance", "figure": "Figure 2-10" },
+        { "refPage": 33, "section": "Adding the bar" },
+        { "refPage": 35, "section": "The Important Things You're Going to Do Wrong" }
+      ],
+      "pdfStandard": "The top of the patella (A) and the hip joint, as identified by the apex in the crease of the shorts (B): \"The B side of the plane formed by these two points must drop below parallel with the ground\" (Ref p. 2, Figure 2-1). \"Correctly is deep, with hips dropping below level with the top of the patellas\" (Ref p. 15) and \"DO NOT accept anything less than full depth, ever\" (Ref p. 33).",
+      "sideView": "assessable",
+      "conditions": [
+        "Hip and knee landmarks are observed (not missing or scale-collapsed) at the bottom frame",
+        "Depth is clearly above or below parallel (outside the MediaPipe hip/knee vs. Figure 2-1 shorts-crease/patella offset borderline band)"
+      ],
+      "sideViewReason": "Profile side view directly shows the hip-to-knee depth plane (Figure 2-1), except when depth is borderline near parallel or pose landmarks collapse/occlude at the bottom.",
+      "evaluationSpec": {
+        "scope": "per_rep",
+        "requiredLandmarks": ["hip", "knee"],
+        "rejectBorderlineDepth": true,
+        "engineeringHeuristics": [
+          {
+            "key": "min_depth_delta_thigh_ratio",
+            "metricField": "depthDeltaNorm",
+            "operator": "gt",
+            "value": 0.0,
+            "unit": "× thigh length (+ = hip below knee)",
+            "rationale": "MediaPipe estimates internal hip/knee joint centers rather than the Figure 2-1 shorts-crease and patella-top landmarks. A positive depthDeltaNorm outside the borderline band indicates hip below knee; reps flagged borderline or scale-collapsed return cannot_assess.",
+            "label": "engineering_heuristic"
+          }
+        ]
+      },
+      "coachingGuidance": "Ref p. 35 notes shallow squats usually occur because the lifter is not looking down, not shoving the knees out parallel to the feet, using a stance too narrow or too wide, or not committing to going deep. Ref p. 33 emphasizes verifying knees are shoved out and never accepting partial squats (Ref pp. 15–19, Figure 2-10)."
+    },
+    {
+      "id": "bar-path-verticality",
+      "name": "Vertical Bar Path",
+      "category": "bar_path",
+      "citations": [
+        { "refPage": 6, "section": "Loaded Human Movement" },
+        { "refPage": 11, "section": "Loaded Human Movement" },
+        { "refPage": 12, "section": "Loaded Human Movement", "figure": "Figure 2-7" },
+        { "refPage": 32, "section": "Adding the bar", "figure": "Figure 2-22" }
+      ],
+      "pdfStandard": "\"A straight vertical line is also the most efficient bar path for a barbell moving through space in a gravitational framework\" (Ref p. 6). \"Any other motion imparted to the bar – i.e., horizontal motion, in a direction either forward or back relative to the lifter – cannot be considered work against gravity\" (Ref p. 6), and off-balance horizontal travel increases leverage effort (Ref pp. 11–12, Figure 2-7).",
+      "sideView": "conditional",
+      "conditions": [
+        "Weight plate / barbell center is reliably tracked (observed status; never a shoulder proxy)",
+        "Shoe foot length is visible for scale normalization"
+      ],
+      "sideViewReason": "Side view is the primary angle for inspecting vertical vs. horizontal barbell travel, provided the plate disc is tracked cleanly.",
+      "evaluationSpec": {
+        "scope": "per_rep",
+        "requiredLandmarks": [],
+        "requiresBarTrack": true,
+        "requiresFeetVisible": true,
+        "engineeringHeuristics": [
+          {
+            "key": "max_bar_horizontal_drift_foot_ratio",
+            "metricField": "barHorizontalDriftFootRatio",
+            "operator": "lte",
+            "value": 0.45,
+            "unit": "× foot length total horizontal range",
+            "rationale": "Ref pp. 6–12 state the vertical bar path standard qualitatively with no numeric millimeter/inch cutoff. 0.45 × foot length allows modest 2D tracking noise and light-load variance while flagging clear forward/backward bar loops.",
+            "label": "engineering_heuristic"
+          }
+        ]
+      },
+      "coachingGuidance": "Ref pp. 11–12 and Figure 2-22 (Ref p. 32) explain that horizontal bar drift forces wasted energy against bad leverage—commonly caused by flopping forward at the bottom, losing chest/back tightness, or setting an overly vertical torso that shifts weight off the midfoot."
+    },
+    {
+      "id": "bar-over-midfoot",
+      "name": "Barbell Balanced Over Midfoot",
+      "category": "bar_path",
+      "citations": [
+        { "refPage": 8, "section": "Loaded Human Movement" },
+        { "refPage": 9, "section": "Loaded Human Movement", "figure": "Figure 2-5" },
+        { "refPage": 10, "section": "Loaded Human Movement", "figure": "Figure 2-6" },
+        { "refPage": 11, "section": "Loaded Human Movement" },
+        { "refPage": 12, "section": "Loaded Human Movement", "figure": "Figure 2-7" },
+        { "refPage": 32, "section": "Adding the bar", "figure": "Figure 2-22" }
+      ],
+      "pdfStandard": "\"The midfoot is exactly halfway between either end of the sole of the shoe\" (Ref p. 8). \"'Good technique' in barbell training is easily and understandably defined as the ability of the lifter to keep the bar vertically aligned with the balance point\" (Ref p. 11, Figure 2-5). Note: \"at light weights, where the mass is primarily that of the body itself, the bar may be forward of the midfoot in a position of stability\" (Ref p. 8).",
+      "sideView": "conditional",
+      "conditions": [
+        "Weight plate / barbell center is observed during the rep",
+        "Heel and toe are clearly visible (at bottom or anchored from standing frames) to locate the midfoot"
+      ],
+      "sideViewReason": "Side view shows horizontal alignment between the bar center and shoe midpoint, though barbell load is unknown (Ref p. 8 notes lighter loads may sit slightly forward of midfoot).",
+      "evaluationSpec": {
+        "scope": "per_rep",
+        "requiredLandmarks": [],
+        "requiresBarTrack": true,
+        "requiresFeetVisible": true,
+        "alwaysIncludeCaveat": "Barbell weight is unknown from video; Ref p. 8 notes that at light weights the bar may sit slightly forward of the midfoot while still in balance.",
+        "engineeringHeuristics": [
+          {
+            "key": "max_abs_bar_midfoot_offset_foot_ratio",
+            "metricField": "barMidfootOffsetFootRatio",
+            "operator": "abs_lte",
+            "value": 0.45,
+            "unit": "× foot length from midfoot (+ forward, - behind)",
+            "rationale": "Ref pp. 8–12 define midfoot alignment qualitatively without a numeric distance cutoff. |offset| <= 0.45 × foot length checks that the bar remains over the shoe footprint near the midfoot balance zone.",
+            "label": "engineering_heuristic"
+          }
+        ]
+      },
+      "coachingGuidance": "Ref pp. 10–12 and 32–33 state that balance problems usually indicate either a back angle that is too vertical (shifting weight off midfoot) or flopping forward (dropping the bar forward of midfoot, Figure 2-22). Keep weight evenly balanced over the middle of the feet through the full range of motion."
+    },
+    {
+      "id": "back-angle",
+      "name": "Low-Bar Back Angle & Torso Control",
+      "category": "torso_and_hips",
+      "citations": [
+        { "refPage": 9, "section": "Loaded Human Movement", "figure": "Figure 2-5" },
+        { "refPage": 11, "section": "Loaded Human Movement" },
+        { "refPage": 13, "section": "Loaded Human Movement", "figure": "Figure 2-8" },
+        { "refPage": 14, "section": "Loaded Human Movement" },
+        { "refPage": 22, "section": "Generating hip drive", "figure": "Figure 2-13" },
+        { "refPage": 32, "section": "Adding the bar", "figure": "Figure 2-22" },
+        { "refPage": 35, "section": "The Important Things You're Going to Do Wrong" }
+      ],
+      "pdfStandard": "The back angle is formed by the plane of the torso and the horizontal floor (Ref pp. 9, 11, Figure 2-5). In the low-bar squat, \"your back is inclined at about a 45-degree angle, not at all vertical\" (Ref p. 22, Figure 2-13). Faults: \"Your back will (usually) be too vertical... or your back will be too horizontal, due to your failure to keep your chest up\" (Ref p. 35), and \"Flopping forward allows the bar to drop forward of the midfoot\" (Ref p. 32, Figure 2-22).",
+      "sideView": "conditional",
+      "conditions": [
+        "Both shoulder and hip landmarks are observed (not occluded by the weight plate or collapsed) at the bottom frame"
+      ],
+      "sideViewReason": "Back angle is a sagittal-plane angle (Figure 2-5), but in strict side views the near-side weight plate frequently covers the shoulder landmark.",
+      "evaluationSpec": {
+        "scope": "per_rep",
+        "requiredLandmarks": ["shoulder", "hip"],
+        "engineeringHeuristics": [
+          {
+            "key": "bottom_back_angle_deg_range",
+            "metricField": "backAngleBottomDeg",
+            "operator": "between",
+            "value": [35, 58],
+            "unit": "degrees vs horizontal floor",
+            "rationale": "Ref p. 22 specifies 'about a 45-degree angle' qualitatively for low-bar squats. [35°, 58°] accommodates limb-length proportions while flagging overly vertical (>58°, often high-bar) or collapsed horizontal (<35°) torsos.",
+            "label": "engineering_heuristic"
+          }
+        ]
+      },
+      "coachingGuidance": "Ref pp. 13–14, 32–33, and 35 emphasize that the low-bar squat requires sitting back and leaning forward rather than trying to stay vertical (which shifts work off the hamstrings and often reflects a high-bar position), while keeping the chest up and back tight so the torso does not flop forward."
+    },
+    {
+      "id": "hip-drive",
+      "name": "Hip Drive Out of Bottom & Turnaround",
+      "category": "torso_and_hips",
+      "citations": [
+        { "refPage": 1, "section": "The Squat" },
+        { "refPage": 15, "section": "Squat Depth – Safety and Importance" },
+        { "refPage": 22, "section": "Generating hip drive" },
+        { "refPage": 23, "section": "Generating hip drive", "figure": "Figure 2-14" },
+        { "refPage": 32, "section": "Adding the bar" },
+        { "refPage": 35, "section": "The Important Things You're Going to Do Wrong" }
+      ],
+      "pdfStandard": "\"Don't stop at the bottom. Just go down and immediately come back up, driving your butt straight up, not forward, out of the bottom\" (Ref p. 32; Ref pp. 1, 22–23, Figure 2-14). Fault: \"You will lift your chest instead of driving your hips up. This will kill your power out of the bottom by making your back angle too vertical\" (Ref p. 35).",
+      "sideView": "conditional",
+      "conditions": [
+        "Shoulder and hip landmarks are observed through the bottom and early ascent (not plate-occluded)"
+      ],
+      "sideViewReason": "Detecting premature chest-lift vs. maintaining back angle during early hip drive requires unoccluded shoulder and hip tracking through turnaround.",
+      "evaluationSpec": {
+        "scope": "per_rep",
+        "requiredLandmarks": ["shoulder", "hip"],
+        "engineeringHeuristics": [
+          {
+            "key": "max_early_ascent_chest_rise_deg",
+            "metricField": "backAngleAscentDeltaDeg",
+            "operator": "lte",
+            "value": 10,
+            "unit": "degrees verticalization in early ascent",
+            "rationale": "Ref pp. 22–23 and 35 describe driving hips straight up without lifting the chest early, with no numeric degree cutoff; <= +10° change from bottom to early ascent checks that back angle holds steady out of the hole.",
+            "label": "engineering_heuristic"
+          },
+          {
+            "key": "max_bottom_dwell_sec",
+            "metricField": "bottomDwellSec",
+            "operator": "lte",
+            "value": 0.6,
+            "unit": "seconds at bottom",
+            "rationale": "Ref p. 32 says 'don't stop at the bottom' (use the stretch reflex rebound, Ref p. 16) without stating a duration; <= 0.6 s separates continuous turnaround from a deliberate pause.",
+            "label": "engineering_heuristic"
+          }
+        ]
+      },
+      "coachingGuidance": "Ref pp. 1, 22–23 (Figure 2-14), and 35 cue visualizing a chain pulling the sacral area / hips straight up out of the bottom immediately using the stretch reflex rather than pausing or lifting the chest first."
+    },
+    {
+      "id": "foot-balance-heels-flat",
+      "name": "Feet Flat & Heels Down",
+      "category": "feet_and_knees",
+      "citations": [
+        { "refPage": 8, "section": "Loaded Human Movement" },
+        { "refPage": 9, "section": "Loaded Human Movement" },
+        { "refPage": 10, "section": "Loaded Human Movement", "figure": "Figure 2-6" },
+        { "refPage": 22, "section": "Generating hip drive", "figure": "Figure 2-13" },
+        { "refPage": 32, "section": "Adding the bar" }
+      ],
+      "pdfStandard": "\"The feet are flat on the ground\" (Ref p. 22, Figure 2-13), with \"heels down\" (Ref p. 24), and \"Your weight should stay evenly balanced over the middle of your feet\" (Ref p. 32; Ref pp. 8–10, Figure 2-6).",
+      "sideView": "conditional",
+      "conditions": [
+        "Shoe heel and toe are observed (not cropped, occluded, or scale-collapsed) at rep start and bottom"
+      ],
+      "sideViewReason": "Side view can detect heel lift off the floor when shoes are clearly framed and lower-body landmarks remain stable.",
+      "evaluationSpec": {
+        "scope": "per_rep",
+        "requiredLandmarks": ["heel", "footIndex"],
+        "engineeringHeuristics": [
+          {
+            "key": "max_heel_lift_foot_ratio",
+            "metricField": "heelLiftNorm",
+            "operator": "lte",
+            "value": 0.12,
+            "unit": "× foot length upward heel rise",
+            "rationale": "Ref p. 22 requires flat feet qualitatively without a pixel/mm cutoff; <= 0.12 × foot length allows small landmark jitter while flagging clear heel lift.",
+            "label": "engineering_heuristic"
+          }
+        ]
+      },
+      "coachingGuidance": "Ref pp. 10, 22, and 32 connect heel lift or forward weight shift onto the balls of the feet to letting the bar/weight drift forward of midfoot or pushing forward instead of driving the hips straight up."
+    },
+    {
+      "id": "knee-forward-travel",
+      "name": "Sagittal Knee Position Relative to Toes",
+      "category": "feet_and_knees",
+      "citations": [
+        { "refPage": 16, "section": "Squat Depth – Safety and Importance" },
+        { "refPage": 17, "section": "Squat Depth – Safety and Importance" },
+        { "refPage": 22, "section": "Generating hip drive", "figure": "Figure 2-13" }
+      ],
+      "pdfStandard": "At the bottom of a proper low-bar squat, \"the knees are just a little forward of the toes\" (Ref p. 22, Figure 2-13), whereas upright partial squats force \"the knees quite forward of the midfoot – much more so than the low-bar squat form we will be using, which keeps the knees back and uses the hips as the primary mover of the load\" (Ref p. 17).",
+      "sideView": "conditional",
+      "conditions": [
+        "Near-side knee and toe landmarks are observed at the bottom frame"
+      ],
+      "sideViewReason": "Side view directly shows anterior knee travel relative to the toes, though stance toe-out (~30°) slightly foreshortens apparent foot length.",
+      "evaluationSpec": {
+        "scope": "per_rep",
+        "requiredLandmarks": ["knee", "footIndex"],
+        "alwaysIncludeCaveat": "A ~30° toe-out stance foreshortens apparent foot length in side view, and MediaPipe footIndex tracks the ball/forefoot rather than exact shoe tip.",
+        "engineeringHeuristics": [
+          {
+            "key": "max_knee_forward_of_toe_foot_ratio",
+            "metricField": "kneeForwardOfToeFootRatio",
+            "operator": "lte",
+            "value": 0.55,
+            "unit": "× foot length past toe",
+            "rationale": "Ref p. 22 describes knees 'just a little forward of the toes' qualitatively; <= 0.55 × foot length allows normal low-bar knee position plus foreshortening while flagging excessive forward knee slide.",
+            "label": "engineering_heuristic"
+          }
+        ]
+      },
+      "coachingGuidance": "Ref pp. 16–17 and 22 explain that pushing the hips back, shoving the knees out, and using the proper inclined low-bar back angle keep the knees from sliding excessively forward and load the hamstrings to balance anterior knee force."
+    },
+    {
+      "id": "eye-gaze-neck",
+      "name": "Eye Gaze & Cervical Spine Alignment",
+      "category": "head_and_setup",
+      "citations": [
+        { "refPage": 22, "section": "Generating hip drive" },
+        { "refPage": 23, "section": "Generating hip drive" },
+        { "refPage": 24, "section": "Generating hip drive" },
+        { "refPage": 25, "section": "Generating hip drive", "figure": "Figure 2-15" },
+        { "refPage": 26, "section": "Generating hip drive", "figure": "Figure 2-16" },
+        { "refPage": 35, "section": "The Important Things You're Going to Do Wrong" }
+      ],
+      "pdfStandard": "\"Put your chin down slightly and look at a point on the floor 4 or 5 feet in front of you\" (Ref p. 24; Ref pp. 22, 26, Figure 2-16). Looking up at the ceiling overextends the cervical spine and \"diminishes the ability to use the posterior chain during the drive up from the bottom\" (Ref pp. 23–25, Figure 2-15). Fault: \"You will fail to look down. This will kill your hip drive\" (Ref p. 35).",
+      "sideView": "conditional",
+      "conditions": [
+        "Ear and nose landmarks are observed (not occluded by the weight plate) at the bottom frame"
+      ],
+      "sideViewReason": "Side view can detect obvious upward head/neck extension when ear and nose are unobstructed, but cannot observe eyeball gaze direction independently of head tilt.",
+      "evaluationSpec": {
+        "scope": "per_rep",
+        "requiredLandmarks": ["ear", "nose"],
+        "alwaysIncludeCaveat": "Eye gaze direction itself cannot be tracked from pose landmarks; this check only evaluates head/neck pitch when ear and nose are unobstructed.",
+        "engineeringHeuristics": [
+          {
+            "key": "max_head_tilt_up_deg",
+            "metricField": "headTiltDeg",
+            "operator": "lte",
+            "value": 15,
+            "unit": "degrees ear-to-nose pitch vs horizontal",
+            "rationale": "Ref pp. 23–26 warn against looking up at the ceiling with cervical overextension without specifying a head angle; pitch <= +15° flags clear upward head craning while tolerating neutral neck alignment.",
+            "label": "engineering_heuristic"
+          }
+        ]
+      },
+      "coachingGuidance": "Ref pp. 24–26 (Figures 2-15 and 2-16) instruct fixing the eyes on a spot on the floor 4–5 feet ahead (or low on a close wall) with the chin down slightly so the cervical spine stays neutral and hip drive fires cleanly."
+    },
+    {
+      "id": "bar-placement",
+      "name": "Low-Bar Placement Below Scapular Spine",
+      "category": "head_and_setup",
+      "citations": [
+        { "refPage": 13, "section": "Loaded Human Movement", "figure": "Figure 2-8" },
+        { "refPage": 14, "section": "Loaded Human Movement" },
+        { "refPage": 15, "section": "Loaded Human Movement" },
+        { "refPage": 29, "section": "Adding the bar" },
+        { "refPage": 30, "section": "Adding the bar", "figure": "Figure 2-19" },
+        { "refPage": 35, "section": "The Important Things You're Going to Do Wrong" }
+      ],
+      "pdfStandard": "\"Place the bar in the correct position, just immediately under the bone you feel at the top of the shoulder blades – the spine of the scapula\" (Ref pp. 29–30, Figure 2-19; Ref p. 13, Figure 2-8), resting on a shelf over the posterior deltoids rather than high on top of the traps. Fault: \"You will place the bar too high on your back. This will adversely affect your back angle and your hip drive\" (Ref p. 35).",
+      "sideView": "conditional",
+      "conditions": [
+        "Upper back and scapular spine shelf are directly visible without weight-plate occlusion (typically requires an oblique/rear angle)"
+      ],
+      "sideViewReason": "In a true side view, the near-side weight plate covers the upper back and scapular spine, and 2D pose landmarks cannot localize the spine of the scapula.",
+      "evaluationSpec": {
+        "scope": "video",
+        "requiredLandmarks": ["shoulder"],
+        "requiresBarTrack": true,
+        "engineeringHeuristics": []
+      },
+      "coachingGuidance": "Ref pp. 13–14 and 29–30 (Figure 2-19) instruct placing the bar immediately below the spine of the scapula rather than on top of the traps, because a high-bar position forces a more vertical back angle and reduces hamstring involvement."
+    },
+    {
+      "id": "stance-width-toe-angle",
+      "name": "Stance Width & 30° Toe-Out Angle",
+      "category": "frontal_or_occluded",
+      "citations": [
+        { "refPage": 14, "section": "Loaded Human Movement" },
+        { "refPage": 19, "section": "Generating hip drive" },
+        { "refPage": 20, "section": "Generating hip drive", "figure": "Figure 2-12" },
+        { "refPage": 32, "section": "Adding the bar" },
+        { "refPage": 35, "section": "The Important Things You're Going to Do Wrong" }
+      ],
+      "pdfStandard": "\"We will use a fairly neutral foot placement, with the heels about shoulder width apart and the toes pointed out at about 30 degrees\" (Ref p. 19, Figure 2-12; Ref pp. 14, 32). Fault: \"Your stance will be either too narrow or too wide, with your toes usually pointed too forward. This will result in a squat that is not below parallel\" (Ref p. 35).",
+      "sideView": "not_assessable",
+      "conditions": [],
+      "sideViewReason": "Heel-to-heel width and horizontal ~30° toe-out angle lie in the frontal/overhead plane and cannot be measured from a side-view camera.",
+      "evaluationSpec": {
+        "scope": "video",
+        "requiredLandmarks": [],
+        "engineeringHeuristics": []
+      },
+      "coachingGuidance": "Verify from a front or 45-degree view that heels are about shoulder-width apart and toes point out ~30° so thighs clear the torso and adductors stretch into full depth (Ref pp. 19–20, Figure 2-12)."
+    },
+    {
+      "id": "knees-out-tracking",
+      "name": "Knees Shoved Out Parallel to Feet",
+      "category": "frontal_or_occluded",
+      "citations": [
+        { "refPage": 14, "section": "Loaded Human Movement" },
+        { "refPage": 21, "section": "Generating hip drive" },
+        { "refPage": 22, "section": "Generating hip drive", "figure": "Figure 2-13" },
+        { "refPage": 33, "section": "Adding the bar" },
+        { "refPage": 35, "section": "The Important Things You're Going to Do Wrong" }
+      ],
+      "pdfStandard": "\"Your knees are shoved out to where they are in a parallel line with your feet\" (Ref p. 22, Figure 2-13; Ref p. 14). Fault: \"You will fail to shove your knees out as you start down. This will make correct depth hard to attain and will kill your hip drive\" (Ref p. 35).",
+      "sideView": "not_assessable",
+      "conditions": [],
+      "sideViewReason": "Lateral knee tracking (shoving knees out vs. inward knee collapse/valgus) occurs in the frontal plane and is invisible from a side-view camera.",
+      "evaluationSpec": {
+        "scope": "video",
+        "requiredLandmarks": [],
+        "engineeringHeuristics": []
+      },
+      "coachingGuidance": "Check from a front or 45-degree view that both knees are actively shoved out parallel with the toes from the start of descent through turnaround (Ref pp. 21–22, 33, 35)."
+    },
+    {
+      "id": "grip-and-wrists",
+      "name": "Grip Width, Thumbs Over Bar & Straight Wrists",
+      "category": "frontal_or_occluded",
+      "citations": [
+        { "refPage": 27, "section": "Adding the bar" },
+        { "refPage": 28, "section": "Adding the bar", "figure": "Figure 2-17" },
+        { "refPage": 29, "section": "Adding the bar", "figure": "Figure 2-18" },
+        { "refPage": 31, "section": "Adding the bar", "figure": "Figure 2-20" }
+      ],
+      "pdfStandard": "Take an even grip—on a standard power bar with \"16–17 inches between the ends of the outside knurl, and 32 inches between the finger marks,\" hands generally sit between those markings as narrow as flexibility permits (Ref pp. 27–28, Figure 2-17). \"The thumbs should be placed on top of the bar so that the wrists can be held in a straight line with the forearms. The elbows should be cranked up to trap the bar between the hands and the back\" (Ref pp. 28–29, Figure 2-18; Ref p. 31, Figure 2-20).",
+      "sideView": "not_assessable",
+      "conditions": [],
+      "sideViewReason": "Grip width symmetry requires a rear view, and hands, thumbs, and wrists are blocked by the weight plates in side view.",
+      "evaluationSpec": {
+        "scope": "video",
+        "requiredLandmarks": [],
+        "engineeringHeuristics": []
+      },
+      "coachingGuidance": "Check from a rear-angle video that grip is symmetric, thumbs are over the bar with straight wrists bearing no bar weight, and elbows/chest lift together to trap the bar tightly on the back (Ref pp. 27–29, 31)."
+    },
+    {
+      "id": "back-rigidity-flatness",
+      "name": "Flat, Rigid Spine (Lumbar & Thoracic Extension)",
+      "category": "frontal_or_occluded",
+      "citations": [
+        { "refPage": 11, "section": "Loaded Human Movement" },
+        { "refPage": 22, "section": "Generating hip drive" },
+        { "refPage": 29, "section": "Adding the bar" },
+        { "refPage": 32, "section": "Adding the bar", "figure": "Figure 2-22" }
+      ],
+      "pdfStandard": "\"Your back should be as flat as you can get it\" (Ref p. 22), with \"the back... held tight in lumbar and thoracic extension\" (Ref p. 32, Figure 2-22) and \"held rigid during the squat\" (Ref p. 11) by lifting chest and elbows (Ref p. 29).",
+      "sideView": "not_assessable",
+      "conditions": [],
+      "sideViewReason": "Two-point MediaPipe shoulder-to-hip landmarks form a straight line and cannot detect lumbar rounding or thoracic flexion; visual/manual inspection is required.",
+      "evaluationSpec": {
+        "scope": "video",
+        "requiredLandmarks": [],
+        "engineeringHeuristics": []
+      },
+      "coachingGuidance": "Hold the entire spine rigid in tight lumbar and thoracic extension—lifting the chest and elbows and taking/holding a big breath before descending—so the lower back never rounds at the bottom (Ref pp. 22, 29, 32)."
+    },
+    {
+      "id": "rack-height-and-walkout",
+      "name": "Rack Height, Unrack, Walkout & Racking",
+      "category": "frontal_or_occluded",
+      "citations": [
+        { "refPage": 26, "section": "Adding the bar" },
+        { "refPage": 27, "section": "Adding the bar" },
+        { "refPage": 30, "section": "Adding the bar" },
+        { "refPage": 31, "section": "Adding the bar", "figure": "Figure 2-21" },
+        { "refPage": 32, "section": "Adding the bar" },
+        { "refPage": 33, "section": "Adding the bar" },
+        { "refPage": 35, "section": "The Important Things You're Going to Do Wrong" }
+      ],
+      "pdfStandard": "\"Set the rack height so that the bar in the rack is at about the level of your mid-sternum\" (Ref pp. 26–27). \"ALWAYS STEP BACK OUT OF THE RACK\" with \"both feet under the bar\" (Ref pp. 30–31, Figure 2-21), take \"one step back out of the rack\" (Ref pp. 31–32), and \"to rack the bar safely and easily, walk forward until it touches the vertical parts of the rack\" (Ref p. 33). Fault: \"You will set the bar in the rack in a position that is too high\" (Ref p. 35).",
+      "sideView": "not_assessable",
+      "conditions": [],
+      "sideViewReason": "Short workout clips frequently trim out rack setup, unrack, and rerack, and J-hook vs. mid-sternum height is not tracked by pose/rep metrics.",
+      "evaluationSpec": {
+        "scope": "video",
+        "requiredLandmarks": [],
+        "engineeringHeuristics": []
+      },
+      "coachingGuidance": "Set J-hooks around mid-sternum height, brace tightly with both feet under the bar before unracking, take one controlled step back, and walk forward into the uprights when racking (Ref pp. 26–27, 30–33, 35)."
+    }
+  ]
+}

@@ -1,77 +1,79 @@
 # Architecture
 
-> **Status:** Planned v1 architecture (docs-only initialization; no application code written yet). Update this guide whenever the implemented shape changes.
+> **Status:** Implemented v1 architecture (Slices 1–4 complete). Keep this guide aligned whenever contracts or module boundaries change.
 
 ## Overview
 
-**Replens** is an exercise-agnostic consumer web application for automated exercise form analysis. Heavy video decoding, pose tracking, barbell tracking, biomechanics math, and rule status evaluation run **deterministically** so assessments are repeatable, inspectable, and zero-GPU on the server. Next.js API routes stay lightweight: `/api/detect` gates exercise/camera view from compact sampled frames, and `/api/analyze` loads the standalone runtime skill file from disk to synthesize cited coaching feedback at `temperature: 0`.
+**Replens** is an exercise-agnostic consumer web application for automated exercise form analysis. Heavy video decoding, pose tracking, barbell tracking, biomechanics math, suitability gating, and rule status evaluation run **deterministically** so assessments are repeatable, privacy-first (zero video frames leave the browser), and zero-GPU on the server. Next.js API routes stay lightweight: `/api/detect` gates exercise/camera view from compact numeric pose/motion signals, and `/api/analyze` loads the standalone runtime skill file fresh from disk to synthesize cited coaching feedback at `temperature: 0`.
 
 In v1, Replens ships **Barbell Squat (side-view)** by loading `skills/barbell-squat.json` directly (no multi-exercise registry over-engineering in v1). Future exercises plug in via new skill files under `/skills/`.
 
 ## Data flow
 
 ```text
-  CLIENT (Browser)                            SERVER (Next.js API)
-  ────────────────                            ────────────────────
+  CLIENT (Browser — raw video stays on-device)      SERVER (Next.js Node.js API)
+  ────────────────────────────────────────────      ────────────────────────────
 
-  ┌──────────────────────────┐
-  │  1. Load & Decode        │
-  │     rVFC frame timing    │
-  └────────────┬─────────────┘
-               │
-               │  3-5 sample JPEGs            ┌──────────────────────────┐
-               ├─────────────────────────────▶│  POST /api/detect        │
-               │                              │  Exercise & view gate    │
-               │                              └────────────┬─────────────┘
-               │                                           │
-               │  gatekeeper result                        │
-               │◀──────────────────────────────────────────┘
-               │
-               ├── unsuitable ──▶  Honest rejection & recording tips
-               │
-               ▼
-  ┌──────────────────────────┐                ┌──────────────────────────┐
-  │  2. Vision & Math        │                │  skills/barbell-squat    │
-  │     MediaPipe Pose WASM  │                │  .json (fresh from disk) │
-  │     Plate bar tracker    │                └────────────┬─────────────┘
-  │     Pose quality gate    │                             │
-  │     Deterministic math   │                             ▼
-  └─────┬──────────────┬─────┘                ┌──────────────────────────┐
-        │              │  VideoMetrics JSON   │  POST /api/analyze       │
-        │              ├─────────────────────▶│  1. Deterministic status │
-        │              │                      │  2. LLM prose (temp = 0) │
-        │              │                      └────────────┬─────────────┘
-        │  FrameData   │                                   │
-        │  & bar path  │  AssessmentReport                 │
-        │              │◀──────────────────────────────────┘
-        ▼              ▼
-  ┌──────────────────────────┐
-  │  3. Synced Playback UI   │
-  │     <video> + <canvas>   │
-  │     Cited report & debug │
-  └──────────────────────────┘
+  ┌──────────────────────────────┐
+  │ 1. Stepped-Seek Pose & Bar   │
+  │    MediaPipe Heavy WASM      │
+  │    Inner-core ZNCC tracker   │
+  │    Outer-disc occlusion      │
+  │    Deterministic biomech     │
+  └──────────────┬───────────────┘
+                 │
+                 │  VideoMetrics + motionSignals    ┌──────────────────────────┐
+                 ├─────────────────────────────────▶│  POST /api/detect        │
+                 │  (zero video frames sent)        │  Deterministic view/ROM  │
+                 │                                  └────────────┬─────────────┘
+                 │  GatekeeperResult                             │
+                 │◀──────────────────────────────────────────────┘
+                 │
+                 ├── unsuitable ──▶  UnsuitableGateCard (skips LLM spend)
+                 │
+                 ▼                                  ┌──────────────────────────┐
+                 │                                  │  skills/<skillId>.json   │
+                 │                                  │  (fresh from disk)       │
+                 │                                  └────────────┬─────────────┘
+                 │                                               ▼
+                 │  VideoMetrics + skillId          ┌──────────────────────────┐
+                 ├─────────────────────────────────▶│  POST /api/analyze       │
+                 │                                  │  1. Deterministic status │
+                 │                                  │  2. Gemini prose (T = 0) │
+                 │                                  └────────────┬─────────────┘
+                 │  AssessmentReport + telemetry                 │
+                 │◀──────────────────────────────────────────────┘
+                 ▼
+  ┌──────────────────────────────┐
+  │ 2. Synced Playback & Report  │
+  │    <video> + rVFC <canvas>   │
+  │    Cited cards + live diff   │
+  └──────────────────────────────┘
 ```
 
-## Planned module structure
+## Implemented module structure
 
-> Paths below will be created starting in Slice 1.
-
-| Planned path | Responsibility |
+| Path | Responsibility |
 |---|---|
 | `skills/barbell-squat.json` | Standalone, human-readable runtime rulebook extracted from Ref pp. 1–35 (`pdfStandard` + labeled `engineeringHeuristics[]`) |
-| `src/app/page.tsx` | Consumer flow: file load → processing progress → synced annotated video + report + evidence drawer |
-| `src/app/api/detect/route.ts` | Multimodal exercise & camera-angle gatekeeper accepting 3–5 compact JPEG frames |
-| `src/app/api/analyze/route.ts` | Reads `skills/barbell-squat.json` fresh from disk, computes deterministic finding statuses, calls LLM (`temperature: 0`) for cited explanations/coaching, supports re-run on cached `VideoMetrics` |
-| `src/lib/types.ts` | Single source of truth for TypeScript types and Zod schemas (see Data Contracts below) |
-| `src/lib/skills/loader.ts` | Fresh-from-disk reader, SHA-256 version hash, and Zod validator for `skills/barbell-squat.json` (no vector DB, no hardcoded rules) |
-| `src/lib/skills/evaluator.ts` | Pure deterministic rule status evaluator (`meets_standard` \| `does_not_meet_standard` \| `cannot_assess`) driven exclusively by the loaded skill file + `VideoMetrics` |
-| `src/lib/vision/video-sampler.ts` | `requestVideoFrameCallback`-timed frame extraction (handles 9:16 portrait / VFR video without drift; graceful `currentTime` fallback) |
-| `src/lib/vision/pose-tracker.ts` | MediaPipe Pose Landmarker (browser WASM) wrapper producing `FrameData[]` with `observed` / `estimated` / `missing` provenance and plate-disc occlusion downgrade |
-| `src/lib/vision/barbell-tracker.ts` | Client-side plate-center bar tracker (45-min cap; fallback order: auto plate track → 1-click first-frame plate seed → `cannot_assess`, never shoulder proxy) |
-| `src/lib/biomechanics/` | Pure deterministic TypeScript math: pose quality gate, angles (`Figure 2-5`), depth plane (`Figure 2-1` with borderline `cannot_assess`), midfoot estimate, bar-path drift, rep segmentation & bottom-frame detection |
-| `src/lib/ai/` | Provider adapter (`temperature: 0`), prompt builders enforcing PDF-only grounding, and Zod output verification |
-| `src/components/` | `UploadPanel`, `ProcessingStepper`, `AnnotatedVideoPlayer` (`<video>` + `<canvas>`), `AssessmentReportView`, `EvidenceDrawer` |
-| `tests/` | Vitest unit tests for deterministic biomechanics, rule evaluator, skill loader, and live-edit status changes |
+| `src/lib/types.ts` | Single source of truth for canonical TypeScript interfaces |
+| `src/lib/schemas/videoMetrics.ts` | Shared Zod request schemas imported by both `/api/detect` and `/api/analyze` |
+| `src/lib/vision/poseTracker.ts` | MediaPipe Pose Landmarker Heavy (browser WASM + dual shader warm-up) + deterministic stepped-seek sampler + bilateral `frontalViewRatio` |
+| `src/lib/vision/barTracker.ts` | Inner-core frozen-seed circular ZNCC plate tracker + outer bumper-plate radius (`auto_plate` → 1-click `manual_seed_plate` → `unavailable`, never shoulder proxy) |
+| `src/lib/vision/occlusion.ts` | Pure aspect-ratio-accurate outer plate-disc occlusion downgrade (`observed` → `estimated`) |
+| `src/lib/vision/geometry.ts` | Pure 2D angle/segment math (`Figure 2-5`), standing baselines, scale-collapse guard, median/percentile filters, and privacy-first `computeDetectMotionSignals` |
+| `src/lib/vision/repSegmenter.ts` | Deterministic hip-Y rep segmentation, bottom-frame detection, per-rep biomechanics, and `VideoQualityDiagnostics` |
+| `src/lib/eval/loadSkill.ts` | Fresh-from-disk `skills/<skillId>.json` reader with safe path containment, SHA-256 hash, Zod validation, and `Session Rule Override` support |
+| `src/lib/eval/detectSuitability.ts` | Deterministic suitability gate (`suitable` \| `suitable_with_warnings` \| `unsuitable`) parameterized by `ExerciseGateProfile` |
+| `src/lib/eval/evaluateRules.ts` | Pure deterministic rule grader driven strictly by `evaluationSpec` + declarative per-rule uncertainty filtering |
+| `src/lib/eval/synthesizeFeedback.ts` | `@google/genai` `temperature: 0` prose synthesis (`thinkingBudget: 0`, 10 s timeout + circuit breaker, deduplicated per-rep payload, 0-token deterministic non-side-view rules) |
+| `src/app/api/{detect,analyze,skill}/route.ts` | Thin Node.js App Router handlers (`runtime = "nodejs"`, `force-dynamic`, `outputFileTracingIncludes` for `skills/**/*`) |
+| `src/components/VideoUploader.tsx` | Consumer upload UI, codec/size/duration validation, recording tips, progress stepper |
+| `src/components/AnnotatedPlayer.tsx` | `<video>` + `rVFC` playback sync, custom bottom controls, 1-click plate seed, rep jump pills |
+| `src/components/player/{drawOverlay.ts,TechnicalDetailsDrawer.tsx}` | Pure `<canvas>` 2D renderer and collapsible debug/telemetry/JSON export drawer |
+| `src/components/{ReportPanel.tsx,UnsuitableGateCard.tsx}` | Overall summary, shimmer skeletons, per-rep cards with clickable timestamp seek, live diff banner, Session Rule Override, and gatekeeper rejection UI |
+| `src/app/page.tsx` | Consumer orchestration wired via a single `ACTIVE_EXERCISE` seam |
+| `src/lib/{vision,eval}/__tests__/` | Vitest unit tests for occlusion, rep segmentation, skill loading + path safety, rule evaluation, gatekeeper, and synthesis helpers |
 
 ## Data contracts
 
@@ -137,18 +139,21 @@ export interface RepMetrics {
   bottomTimeSec: number;
   endTimeSec: number;
   // Deterministic measurements (null if required landmarks were missing/occluded)
-  depthDeltaNorm: number | null;        // (hip.y - knee.y) / thighLength at bottom; >0 means hip below knee
-  depthBorderline: boolean;             // true when within landmark-offset margin near parallel
-  backAngleBottomDeg: number | null;    // torso plane vs horizontal floor (Figure 2-5)
-  hipAngleBottomDeg: number | null;     // torso plane vs femur (Figure 2-5)
-  kneeAngleBottomDeg: number | null;    // femur vs tibia (Figure 2-5)
-  backAngleAscentDeltaDeg: number | null; // change in back angle during initial ascent (positive = chest rising early; negative = flopping forward)
-  bottomDwellSec: number | null;
-  barHorizontalDriftFootRatio: number | null; // max horizontal bar range / observed foot length
-  barMidfootOffsetFootRatio: number | null;   // mean (bar.x - midfoot.x) / foot length (signed forward)
-  kneeForwardOfToeFootRatio: number | null;   // (knee.x - footIndex.x) / foot length at bottom
-  heelLiftNorm: number | null;
-  headTiltDeg: number | null;
+  depthDeltaNorm: number | null;        // unit: × median thigh length; + = hip below knee, - = above knee, 0 = level
+  depthBorderline: boolean;             // true when |depthDeltaNorm| <= engineering heuristic band near parallel
+  backAngleStartDeg: number | null;     // unit: degrees [0, 90] vs horizontal floor at rep start (90 = vertical; Fig 2-5)
+  backAngleBottomDeg: number | null;    // unit: degrees [0, 90] vs horizontal floor at bottom (Fig 2-5)
+  backAngleAscentDeg: number | null;    // unit: degrees [0, 90] vs horizontal floor at ~30% ascent recovery
+  hipAngleBottomDeg: number | null;     // unit: degrees [0, 180] interior torso-hip-femur angle at bottom (Fig 2-5)
+  kneeAngleBottomDeg: number | null;    // unit: degrees [0, 180] interior femur-knee-tibia angle at bottom (Fig 2-5)
+  backAngleAscentDeltaDeg: number | null; // unit: degrees (ascent - bottom); + = more vertical, - = pitched more horizontal
+  bottomDwellSec: number | null;        // unit: seconds spent within engineering heuristic bottom depth band
+  barVerticalDisplacementNorm: number | null; // unit: fraction of frame height [0, 1]; always >= 0
+  barHorizontalDriftFootRatio: number | null; // unit: × median foot length (outlier-filtered); always >= 0
+  barMidfootOffsetFootRatio: number | null;   // unit: × median foot length; + = forward toward toes, - = behind midfoot
+  kneeForwardOfToeFootRatio: number | null;   // unit: × median foot length at bottom; + = knee past toes, - = behind toes
+  heelLiftNorm: number | null;          // unit: × median foot length vs rep start heel Y; + = heel lifted upward
+  headTiltDeg: number | null;           // unit: degrees ear->nose vs horizontal (null unless ear/nose observed & forwardDx > 0); + = up, - = down
   bottomLandmarkStatuses: Record<string, PointStatus>;
   barTrackStatus: PointStatus;
   uncertainties: string[];
@@ -173,8 +178,20 @@ export interface GatekeeperResult {
   exercise: "barbell-squat" | "other" | "none";
   supported: boolean;
   cameraView: "side" | "front" | "rear" | "oblique" | "unclear";
-  suitability: "suitable" | "degraded" | "unsuitable";
+  suitability: "suitable" | "suitable_with_warnings" | "unsuitable";
   reasons: string[];
+  warnings: string[];
+  guidance: string[];
+  signals: {
+    personCountMode: number;
+    sideViewRatio: number;
+    frontalViewRatio: number;
+    feetVisibleFraction: number;
+    repCount: number;
+    hipVerticalRomThighRatio: number;
+    plateOccludedShoulderFraction: number;
+    fpsEstimate: number;
+  };
 }
 
 export interface EngineeringHeuristic {

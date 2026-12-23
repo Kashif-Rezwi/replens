@@ -10,28 +10,50 @@ Shared project instructions for AI coding agents working on **Replens**. Keep de
 
 ## Stack, layout & doc map (load just-in-time)
 
-- **Current state:** Docs-only initialization (no `package.json`, app code, or automated tooling yet).
-- **Detected toolchain:** Node `v22.20.0`, `npm 10.9.3`, `pnpm 11.24.0`.
-- **Planned v1 stack (Slice 1+):** Next.js (App Router, TypeScript), Tailwind CSS, browser MediaPipe Pose Landmarker (WASM) with `requestVideoFrameCallback`, deterministic TypeScript biomechanics/bar tracking/rule evaluator, and Next.js API routes (`/api/detect`, `/api/analyze`).
+- **Current state:** Slices 1–4 + Pass A/B architecture refactor complete (Next.js 15 App Router, TypeScript, Tailwind CSS 4, browser MediaPipe Heavy WASM + stepped-seek capture, inner-core plate tracker + outer-disc occlusion, pure `geometry.ts` + `repSegmenter.ts`, privacy-first `/api/detect`, standalone `skills/barbell-squat.json` + `/api/skill` + `/api/analyze` deterministic grader & Gemini synthesis, modular player/report UI, 31 Vitest tests).
+- **Package manager / toolchain:** `npm` (`10.9.3`), Node `v22.20.0`.
+- **Stack:** Next.js 15 (App Router, TypeScript), Tailwind CSS 4, `@mediapipe/tasks-vision` (`0.10.35`, browser WASM), `@google/genai`, `zod`, `vitest`.
 
 | Path | Purpose |
 |---|---|
 | `AGENTS.md` | Shared instructions, guardrails, and doc map |
-| `.gitignore` | Ignores `.context/`, `.env*` (except `.env.example`), `node_modules/`, `.next/` |
-| `README.md` | Product-facing overview & setup (zero recruiting copy; expanded in Slice 5) |
-| `docs/development.md` | Two-gear workflow, verification contract, handoffs, Git conventions |
-| `docs/architecture.md` | System architecture, ASCII flow, module map, canonical field-level data contracts |
-| `docs/specs/v1-barbell-squat-mvp.md` | Active v1 spec, customer pitch, Ref pp. 1–35 audit, vertical slices, live rule-edit runbook |
+| `.gitignore` | Ignores `.context/`, `.env*` (except `.env.example`), `node_modules/`, `.next/`, `*.tsbuildinfo` |
+| `.env.example` | Environment variable names only (`GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL`) |
+| `skills/barbell-squat.json` | Standalone live-editable runtime rulebook (14 Ref pp. 1–35 rules) |
+| `src/lib/types.ts` | Canonical TypeScript data contracts (matching `docs/architecture.md`) |
+| `src/lib/schemas/videoMetrics.ts` | Shared Zod API schemas for `/api/detect` and `/api/analyze` |
+| `src/lib/vision/poseTracker.ts` | Browser MediaPipe Heavy WASM + stepped-seek sampler + bilateral `frontalViewRatio` |
+| `src/lib/vision/barTracker.ts` | Side-view inner-core ZNCC plate tracker (`auto_plate` → 1-click `manual_seed_plate` → `unavailable`) |
+| `src/lib/vision/occlusion.ts` | Pure aspect-ratio-accurate outer plate-disc occlusion downgrade (`observed` → `estimated`) |
+| `src/lib/vision/geometry.ts` | Pure 2D angle/segment math, standing baselines, scale-collapse guard & `computeDetectMotionSignals` |
+| `src/lib/vision/repSegmenter.ts` | Pure deterministic hip-Y rep segmentation & `VideoMetrics` assembly |
+| `src/lib/eval/loadSkill.ts` | Fresh-from-disk `skills/<skillId>.json` loader (safe path guard), Zod validator, SHA-256 hash |
+| `src/lib/eval/detectSuitability.ts` | Deterministic privacy-first suitability gatekeeper (`suitable` / `suitable_with_warnings` / `unsuitable`) |
+| `src/lib/eval/evaluateRules.ts` | Pure deterministic rule grader & declarative per-rule uncertainty filtering |
+| `src/lib/eval/synthesizeFeedback.ts` | `@google/genai` `temperature: 0` grounded coaching prose (10 s timeout + circuit breaker + deterministic fallback) |
+| `src/app/api/{detect,analyze,skill}/route.ts` | Thin Node.js App Router API routes (`runtime = "nodejs"`, `force-dynamic`) |
+| `src/components/VideoUploader.tsx` | Consumer upload UI, validation, recording tips, progress stepper, error states |
+| `src/components/AnnotatedPlayer.tsx` | Synced `<video>` + `rVFC` playback, bottom controls, 1-click plate seed, rep jump pills |
+| `src/components/player/{drawOverlay.ts,TechnicalDetailsDrawer.tsx}` | Pure `<canvas>` 2D renderer & collapsible debug/telemetry/JSON drawer |
+| `src/components/{ReportPanel.tsx,UnsuitableGateCard.tsx}` | Report UI, shimmer skeletons, clickable timestamps, live diff banner, Session Rule Override, gatekeeper rejection |
+| `src/app/page.tsx` | Main consumer page wired via single `ACTIVE_EXERCISE` seam |
+| `src/lib/{vision,eval}/__tests__/` | Vitest suite (occlusion, repSegmenter, loadSkill, evaluateRules, detect, synthesizeFeedback) |
+| `README.md` | Product-facing overview, setup, env var names, live rule-edit steps |
+| `docs/architecture.md` | Implemented ASCII data flow, module map, canonical field-level data contracts |
+| `docs/specs/v1-barbell-squat-mvp.md` | Active v1 spec, customer pitch, Ref pp. 1–35 audit, live rule-edit runbook |
 | `BUILD_NOTE.md` | Architecture, models, actual time, API costs, disclosures, trade-offs, limits |
 | `AI_USAGE_LOG.md` | AI delegation, verification workflow, and real AI mistakes caught/fixed |
-| `docs/EVIDENCE.md` | Real-video evidence (common sample, difficult/unsuitable clip, live rule-edit proof) |
+| `docs/EVIDENCE.md` | Real-video evidence (`SAMPLE-01`, `SKILL-EDIT-01`, `DIFF-01` slot) + `docs/evidence/*.png` |
 | `.context/AI_Engineer_Hiring_Assignment.pdf` | Local-only (gitignored) authoritative brief (pp. 1–3) and reference manual (Ref pp. 1–35) |
-
-Update this table and **Commands** as `package.json`, `src/`, and `skills/` land in Slice 1.
 
 ## Commands
 
-No package manifest or automated build/lint/test commands exist yet. Populate this section in Slice 1 once Next.js and Vitest are scaffolded.
+| Task | Command |
+|---|---|
+| Dev server | `npm run dev` |
+| Typecheck | `npx tsc --noEmit` (or `npm run typecheck`) |
+| Unit tests | `npm test` |
+| Production build | `npm run build` |
 
 ## Verification
 
