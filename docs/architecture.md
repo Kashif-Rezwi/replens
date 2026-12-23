@@ -137,18 +137,21 @@ export interface RepMetrics {
   bottomTimeSec: number;
   endTimeSec: number;
   // Deterministic measurements (null if required landmarks were missing/occluded)
-  depthDeltaNorm: number | null;        // (hip.y - knee.y) / thighLength at bottom; >0 means hip below knee
-  depthBorderline: boolean;             // true when within landmark-offset margin near parallel
-  backAngleBottomDeg: number | null;    // torso plane vs horizontal floor (Figure 2-5)
-  hipAngleBottomDeg: number | null;     // torso plane vs femur (Figure 2-5)
-  kneeAngleBottomDeg: number | null;    // femur vs tibia (Figure 2-5)
-  backAngleAscentDeltaDeg: number | null; // change in back angle during initial ascent (positive = chest rising early; negative = flopping forward)
-  bottomDwellSec: number | null;
-  barHorizontalDriftFootRatio: number | null; // max horizontal bar range / observed foot length
-  barMidfootOffsetFootRatio: number | null;   // mean (bar.x - midfoot.x) / foot length (signed forward)
-  kneeForwardOfToeFootRatio: number | null;   // (knee.x - footIndex.x) / foot length at bottom
-  heelLiftNorm: number | null;
-  headTiltDeg: number | null;
+  depthDeltaNorm: number | null;        // unit: × median thigh length; + = hip below knee, - = above knee, 0 = level
+  depthBorderline: boolean;             // true when |depthDeltaNorm| <= engineering heuristic band near parallel
+  backAngleStartDeg: number | null;     // unit: degrees [0, 90] vs horizontal floor at rep start (90 = vertical; Fig 2-5)
+  backAngleBottomDeg: number | null;    // unit: degrees [0, 90] vs horizontal floor at bottom (Fig 2-5)
+  backAngleAscentDeg: number | null;    // unit: degrees [0, 90] vs horizontal floor at ~30% ascent recovery
+  hipAngleBottomDeg: number | null;     // unit: degrees [0, 180] interior torso-hip-femur angle at bottom (Fig 2-5)
+  kneeAngleBottomDeg: number | null;    // unit: degrees [0, 180] interior femur-knee-tibia angle at bottom (Fig 2-5)
+  backAngleAscentDeltaDeg: number | null; // unit: degrees (ascent - bottom); + = more vertical, - = pitched more horizontal
+  bottomDwellSec: number | null;        // unit: seconds spent within engineering heuristic bottom depth band
+  barVerticalDisplacementNorm: number | null; // unit: fraction of frame height [0, 1]; always >= 0
+  barHorizontalDriftFootRatio: number | null; // unit: × median foot length (outlier-filtered); always >= 0
+  barMidfootOffsetFootRatio: number | null;   // unit: × median foot length; + = forward toward toes, - = behind midfoot
+  kneeForwardOfToeFootRatio: number | null;   // unit: × median foot length at bottom; + = knee past toes, - = behind toes
+  heelLiftNorm: number | null;          // unit: × median foot length vs rep start heel Y; + = heel lifted upward
+  headTiltDeg: number | null;           // unit: degrees ear->nose vs horizontal (null unless ear/nose observed & forwardDx > 0); + = up, - = down
   bottomLandmarkStatuses: Record<string, PointStatus>;
   barTrackStatus: PointStatus;
   uncertainties: string[];

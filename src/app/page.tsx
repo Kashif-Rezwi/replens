@@ -1,19 +1,24 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnnotatedPlayer } from "@/components/AnnotatedPlayer";
 import { VideoUploader } from "@/components/VideoUploader";
+import { trackBarbell, type ManualPlateSeed } from "@/lib/vision/barTracker";
+import { applyPlateOcclusion } from "@/lib/vision/occlusion";
 import {
   trackVideoPose,
   type PoseTrackingProgress,
   type PoseTrackingResult,
 } from "@/lib/vision/poseTracker";
+import { computeVideoMetrics } from "@/lib/vision/repSegmenter";
 
 export default function HomePage() {
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string>("");
+  const [videoId, setVideoId] = useState<string>("");
   const [progress, setProgress] = useState<PoseTrackingProgress | null>(null);
-  const [tracking, setTracking] = useState<PoseTrackingResult | null>(null);
+  const [rawTracking, setRawTracking] = useState<PoseTrackingResult | null>(null);
+  const [manualSeed, setManualSeed] = useState<ManualPlateSeed | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
 
@@ -43,7 +48,9 @@ export default function HomePage() {
 
     setVideoUrl(nextUrl);
     setFileName(file.name);
-    setTracking(null);
+    setVideoId(`vid-${Date.now()}`);
+    setRawTracking(null);
+    setManualSeed(undefined);
     setError(null);
     setProgress({ stage: "loading_video", percent: 5 });
     setIsProcessing(true);
@@ -51,7 +58,7 @@ export default function HomePage() {
     try {
       const result = await trackVideoPose(nextUrl, setProgress, controller.signal);
       if (controller.signal.aborted) return;
-      setTracking(result);
+      setRawTracking(result);
     } catch (err) {
       if (controller.signal.aborted) return;
       setProgress(null);
@@ -63,8 +70,36 @@ export default function HomePage() {
     }
   };
 
+  // Deterministic Slice 2 pipeline: bar tracking -> plate occlusion downgrade -> VideoMetrics
+  // Recomputes in <30ms from cached thumbnails if user clicks 1-click plate seed or resets to auto.
+  const analysis = useMemo(() => {
+    if (!rawTracking) return null;
+
+    const barTracking = trackBarbell(
+      rawTracking.frames,
+      rawTracking.thumbnails,
+      manualSeed
+    );
+    const aspectRatio = rawTracking.width / Math.max(1, rawTracking.height);
+    const frames = applyPlateOcclusion(rawTracking.frames, barTracking.points, aspectRatio);
+    const metrics = computeVideoMetrics({
+      videoId,
+      frames,
+      barTrack: barTracking.points,
+      durationSec: rawTracking.durationSec,
+      width: rawTracking.width,
+      height: rawTracking.height,
+      fpsEstimate: rawTracking.fpsEstimate,
+      multiPersonFrames: rawTracking.multiPersonFrames,
+      zeroPersonFrames: rawTracking.zeroPersonFrames,
+      manualStepsUsed: barTracking.manualSeedUsed ? ["manual_seed_plate"] : [],
+    });
+
+    return { barTracking, frames, metrics };
+  }, [rawTracking, manualSeed, videoId]);
+
   return (
-    <main className="mx-auto max-w-4xl px-4 py-8 sm:px-6">
+    <main className="mx-auto max-w-4xl px-4 pt-8 pb-20 sm:px-6">
       <header className="mb-8 space-y-1">
         <div className="flex items-center justify-between">
           <h1 className="text-2xl font-semibold tracking-tight text-zinc-50">Replens</h1>
@@ -73,7 +108,7 @@ export default function HomePage() {
           </span>
         </div>
         <p className="text-sm text-zinc-400">
-          Upload a side-view squat clip to inspect tracked movement landmarks directly in your browser.
+          Upload a side-view squat clip to track landmarks, barbell path, reps, and biomechanics locally in your browser.
         </p>
       </header>
 
@@ -85,8 +120,22 @@ export default function HomePage() {
           isProcessing={isProcessing}
         />
 
-        {videoUrl && tracking && (
-          <AnnotatedPlayer videoUrl={videoUrl} fileName={fileName} tracking={tracking} />
+        {videoUrl && rawTracking && analysis && (
+          <AnnotatedPlayer
+            videoUrl={videoUrl}
+            fileName={fileName}
+            frames={analysis.frames}
+            width={rawTracking.width}
+            height={rawTracking.height}
+            durationSec={rawTracking.durationSec}
+            fpsEstimate={rawTracking.fpsEstimate}
+            timingMethod={rawTracking.timingMethod}
+            multiPersonFrames={rawTracking.multiPersonFrames}
+            barTracking={analysis.barTracking}
+            metrics={analysis.metrics}
+            onManualPlateSeed={setManualSeed}
+            onResetPlateSeed={() => setManualSeed(undefined)}
+          />
         )}
       </div>
     </main>

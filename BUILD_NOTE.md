@@ -18,7 +18,7 @@
 |---|---|---|---|
 | Pose Tracking | MediaPipe Pose Landmarker (browser WASM) | Keeps raw video on-device; zero server GPU cost or upload latency | MoveNet, server-side RTMPose/MMPose |
 | Frame Timing | `requestVideoFrameCallback` (+ `currentTime` fallback) | Prevents overlay drift on portrait 9:16 / VFR mobile videos | Fixed-interval `setInterval` / seek-target timestamps |
-| Barbell Tracking | Plate-disc center tracker (45-min cap; 1-click seed fallback; never shoulder proxy) | In side view, near plate center is the true bar axis; explicit fallback prevents fake precision | Browser YOLO/ONNX, shoulder-midpoint proxy |
+| Barbell Tracking | Single-pass grayscale thumbnails + radial-edge circular disc detector + ZNCC template tracker (1-click plate seed fallback; never shoulder proxy) | Runs in <30 ms on re-seed without re-decoding video; static-background rejection catches rack false locks; honest `unavailable` fallback avoids fake precision | Browser YOLO/ONNX, shoulder-midpoint proxy |
 | Rule Status Evaluation | Deterministic TypeScript (`evaluator.ts`) | Eliminates LLM run-to-run status drift and makes live rule-edit diffs repeatable | LLM-assigned pass/fail verdicts |
 | Gatekeeper (`/api/detect`) & Coaching Prose (`/api/analyze`) | *TBD — confirm LLM provider SDK before Slice 1* | Fast multimodal frame check + `temperature: 0` structured JSON prose | Gemini 2.5 Flash, OpenAI GPT-4.1-mini / GPT-4o-mini |
 | Hosting | Local launch guaranteed; Vercel optional in Slice 5 | Local launch allows instant on-disk live rule editing during walkthrough | Mandatory cloud deploy |
@@ -29,11 +29,11 @@
 |---|---|---|---|
 | Phase 0: Repo init, PDF verification & strict audit | — | ~35 min | Initialized workflow/architecture/spec/stubs; caught unverified PDF read during strict audit; verified all quotes & Ref pp. 1–35 via `pdftotext`; moved PDF to gitignored `.context/` and purged from git history |
 | Slice 1: Scaffold, types, upload & synced pose overlay | ~60 min | ~30 min | Next.js 15 + TS + Tailwind 4 + `@mediapipe/tasks-vision@0.10.35`; `src/lib/types.ts`, `poseTracker.ts` (`rVFC` + fallback), `VideoUploader.tsx`, `AnnotatedPlayer.tsx`; fixed live-test `useEffect` abort + metadata race + playback sync cleanup; `tsc` & `next build` pass |
-| Slice 2: Barbell tracker (45m cap), biomechanics & reps | ~75 min | *Pending* | Real-video gate on `TRvg083BrXY` |
+| Slice 2: Barbell tracker (45m cap), biomechanics & reps | ~75 min | ~45 min | Built `barTracker.ts` (circular-masked ZNCC + jump prior + 3-frame median), `occlusion.ts`, `repSegmenter.ts` (time-aware smoothing, 0.4s gap bridge, per-rep heel baseline, strict `headTiltDeg`, `low_fps`), Vitest suite (11/11 pass), unobstructed custom controls + HUD + unified technical drawer; fixed 30fps aliasing (`9.9 -> 15-20 fps`) |
 | Slice 3: Deterministic evaluator, `/api/analyze`, report & live-edit diff | ~60 min | *Pending* | Real-video + live rule-edit gate |
 | Slice 4: `/api/detect`, pose quality gate & failure states | ~50 min | *Pending* | Real-video gate on difficult/unsuitable clip |
 | Slice 5: Evidence capture, deliverables & optional deploy | ~45 min | *Pending* | Final checks & docs |
-| **Total** | **~4–6 hours** | **~65 min logged** | *Update continuously as slices complete* |
+| **Total** | **~4–6 hours** | **~110 min logged** | *Update continuously as slices complete* |
 
 ## 4. Approximate Build & Per-Video Costs
 
@@ -53,7 +53,10 @@
 
 ## 6. Key Trade-Offs
 
-*Expand across Slices 1–5 (initial locked trade-offs: client-side 2D side-view tracking over server 3D/GPU pipelines; deterministic status evaluation + `temperature: 0` LLM prose over free-form LLM verdicts; no overlay toggles and optional Vercel deploy to protect the 4–6h budget).*
+- **Client-side 2D side-view tracking vs. server GPU / 3D pipelines:** Keeps raw video on-device ($0 compute, zero upload latency) at the cost of frontal-plane blind spots (explicitly marked `cannot_assess`).
+- **Barbell tracker (within 45-min cap):** Uses lightweight grayscale thumbnails captured during the single `poseTracker` decode pass + radial-edge disc seeding + ZNCC template tracking with static-rack rejection. On cluttered gym backgrounds where automatic circle detection cannot lock confidently, the user can perform a disclosed **1-click plate seed** (recomputes in <30 ms) or leave bar path `unavailable` (`cannot_assess`) rather than spiraling on custom ML detectors or faking a shoulder proxy.
+- **Deterministic status evaluation + `temperature: 0` LLM prose:** Eliminates LLM run-to-run verdict drift and guarantees repeatable live rule-edit diffs.
+- **Scope discipline for 4–6h box:** Dropped interactive overlay toggles and kept Vercel deploy optional if local works cleanly.
 
 ## 7. Known Limitations & Unfinished Work
 

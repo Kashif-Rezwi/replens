@@ -10,7 +10,7 @@ Shared project instructions for AI coding agents working on **Replens**. Keep de
 
 ## Stack, layout & doc map (load just-in-time)
 
-- **Current state:** Slice 1 implemented (Next.js App Router, TypeScript, Tailwind CSS, `src/lib/types.ts`, browser MediaPipe Pose Landmarker with `requestVideoFrameCallback`, `VideoUploader`, `AnnotatedPlayer`).
+- **Current state:** Slice 2 implemented (Next.js App Router, TypeScript, Tailwind CSS, `src/lib/types.ts`, browser MediaPipe Pose Landmarker + grayscale thumbnail capture, plate-disc `barTracker.ts`, `occlusion.ts`, deterministic `repSegmenter.ts` + Vitest suite, `VideoUploader`, `AnnotatedPlayer` with bar path / rep HUD / 1-click plate seed / `VideoMetrics` JSON drawer).
 - **Package manager / toolchain:** `npm` (`10.9.3`), Node `v22.20.0`.
 - **Stack:** Next.js 15 (App Router, TypeScript), Tailwind CSS 4, `@mediapipe/tasks-vision` (browser WASM), `zod`, `vitest`.
 
@@ -20,11 +20,16 @@ Shared project instructions for AI coding agents working on **Replens**. Keep de
 | `.gitignore` | Ignores `.context/`, `.env*` (except `.env.example`), `node_modules/`, `.next/` |
 | `.env.example` | Environment variable names only (zero secrets) |
 | `package.json` | Dependencies and npm scripts (`dev`, `build`, `typecheck`, `test`) |
+| `vitest.config.ts` | Vitest configuration with `@/` alias resolution |
 | `src/lib/types.ts` | Canonical TypeScript data contracts (matching `docs/architecture.md`) |
-| `src/lib/vision/poseTracker.ts` | Browser MediaPipe Pose Landmarker (WASM) + `requestVideoFrameCallback` sampler |
+| `src/lib/vision/poseTracker.ts` | Browser MediaPipe Pose Landmarker (WASM) + `requestVideoFrameCallback` sampler + compact grayscale thumbnails |
+| `src/lib/vision/barTracker.ts` | Side-view plate-disc barbell tracker (`auto_plate` → 1-click `manual_seed_plate` → `unavailable`, never shoulder proxy) |
+| `src/lib/vision/occlusion.ts` | Pure aspect-ratio-accurate plate-disc occlusion downgrade (`observed` → `estimated`) |
+| `src/lib/vision/repSegmenter.ts` | Pure deterministic rep segmentation, Figure 2-5 diagnostic angles, borderline depth flagging, bar metrics, quality diagnostics |
+| `src/lib/vision/__tests__/` | Vitest unit tests (`occlusion.test.ts`, `repSegmenter.test.ts`) |
 | `src/components/VideoUploader.tsx` | Consumer upload UI, validation, recording tips, progress stepper, error states |
-| `src/components/AnnotatedPlayer.tsx` | `<video>` + `object-contain`/DPR `<canvas>` overlay (`observed` vs. `estimated`) |
-| `src/app/page.tsx` | Main consumer page wiring upload → tracking → synced overlay player |
+| `src/components/AnnotatedPlayer.tsx` | `<video>` + `<canvas>` overlay (skeleton, bar path, rep/bottom HUD, 1-click plate seed, `VideoMetrics` JSON drawer) |
+| `src/app/page.tsx` | Main consumer page wiring upload → pose → bar tracking → occlusion → `VideoMetrics` → player |
 | `README.md` | Product-facing overview & setup (zero recruiting copy; expanded in Slice 5) |
 | `docs/development.md` | Two-gear workflow, verification contract, handoffs, Git conventions |
 | `docs/architecture.md` | System architecture, ASCII flow, module map, canonical field-level data contracts |

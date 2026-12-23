@@ -5,15 +5,25 @@ import {
 } from "@mediapipe/tasks-vision";
 import type { BarTrackPoint, FrameData, LandmarkPoint } from "@/lib/types";
 
+export interface GrayscaleFrame {
+  width: number;
+  height: number;
+  data: Uint8Array; // luminance [0..255], length = width * height
+}
+
 /**
  * Engineering heuristics for landmark provenance classification.
  * NOTE: These are computer-vision visibility heuristics, NOT reference PDF rules.
  */
-const OBSERVED_VISIBILITY_THRESHOLD = 0.65;
-const ESTIMATED_VISIBILITY_THRESHOLD = 0.3;
-const SIDE_SWITCH_HYSTERESIS = 0.15;
-const TARGET_ANALYSIS_FPS = 15;
-const FALLBACK_SAMPLE_FPS = 12;
+const OBSERVED_VISIBILITY_THRESHOLD = 0.65; // engineering heuristic (strict observed gate)
+const ESTIMATED_VISIBILITY_THRESHOLD = 0.3; // engineering heuristic
+const SIDE_SWITCH_HYSTERESIS = 0.15; // engineering heuristic
+const TARGET_FPS_SHORT_CLIP = 20; // engineering heuristic: denser sampling for clips < 15s
+const TARGET_FPS_LONG_CLIP = 15; // engineering heuristic: sampling rate for clips >= 15s
+const SHORT_CLIP_SEC = 15; // engineering heuristic
+const INTERVAL_ALIASING_TOLERANCE = 0.85; // engineering heuristic: prevents 30fps VFR boundary skips
+const FALLBACK_SAMPLE_FPS = 15; // engineering heuristic
+const THUMBNAIL_MAX_SIDE = 240; // engineering heuristic: compact size for fast in-browser bar tracking
 
 const MEDIAPIPE_WASM_URL =
   "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm";
@@ -69,6 +79,7 @@ export interface PoseTrackingProgress {
 
 export interface PoseTrackingResult {
   frames: FrameData[];
+  thumbnails: GrayscaleFrame[];
   durationSec: number;
   width: number;
   height: number;
@@ -105,7 +116,7 @@ async function createFreshPoseLandmarker(): Promise<PoseLandmarker> {
         numPoses: 2, // Detect multi-person frames honestly without crashing
         minPoseDetectionConfidence: 0.4,
         minPosePresenceConfidence: 0.4,
-        minTrackingConfidence: 0.4,
+        minTrackingConfidence: 0.3, // engineering heuristic: keep brief dips as estimated rather than dropping to all-missing
       });
     } catch {
       // Fallback to CPU delegate if WebGL is unavailable
@@ -118,7 +129,7 @@ async function createFreshPoseLandmarker(): Promise<PoseLandmarker> {
         numPoses: 2,
         minPoseDetectionConfidence: 0.4,
         minPosePresenceConfidence: 0.4,
-        minTrackingConfidence: 0.4,
+        minTrackingConfidence: 0.3,
       });
     }
   } catch (err) {
@@ -441,13 +452,38 @@ export async function trackVideoPose(
     if (signal?.aborted) throw new PoseTrackerError("aborted", "Tracking cancelled.");
 
     const frames: FrameData[] = [];
+    const thumbnails: GrayscaleFrame[] = [];
     let previousSide: "left" | "right" | null = null;
     let personDetectedFrames = 0;
     let multiPersonFrames = 0;
     let zeroPersonFrames = 0;
     let lastTimestampMs = -1;
     let lastSampledMediaTime = -Infinity;
-    const minIntervalSec = 1 / TARGET_ANALYSIS_FPS;
+    const targetFps =
+      durationSec < SHORT_CLIP_SEC ? TARGET_FPS_SHORT_CLIP : TARGET_FPS_LONG_CLIP;
+    // 0.85x tolerance prevents 30fps / 29.97fps VFR deltas (~66.6ms) from aliasing past 1/15s (~66.67ms)
+    const minIntervalSec = (1 / targetFps) * INTERVAL_ALIASING_TOLERANCE;
+
+    // Reusable compact canvas to capture grayscale frames synced 1-to-1 with Pose frames
+    const scale = Math.min(1, THUMBNAIL_MAX_SIDE / Math.max(width, height));
+    const thumbW = Math.max(32, Math.round(width * scale));
+    const thumbH = Math.max(32, Math.round(height * scale));
+    const thumbCanvas = document.createElement("canvas");
+    thumbCanvas.width = thumbW;
+    thumbCanvas.height = thumbH;
+    const thumbCtx = thumbCanvas.getContext("2d", { willReadFrequently: true });
+
+    const captureGrayscale = (): GrayscaleFrame => {
+      const gray = new Uint8Array(thumbW * thumbH);
+      if (thumbCtx) {
+        thumbCtx.drawImage(video, 0, 0, thumbW, thumbH);
+        const rgba = thumbCtx.getImageData(0, 0, thumbW, thumbH).data;
+        for (let p = 0, g = 0; p < rgba.length; p += 4, g += 1) {
+          gray[g] = Math.round(0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]);
+        }
+      }
+      return { width: thumbW, height: thumbH, data: gray };
+    };
 
     const processCurrentFrame = (mediaTimeSec: number) => {
       const rawTs = Math.round(mediaTimeSec * 1000);
@@ -466,6 +502,7 @@ export async function trackVideoPose(
       const built = buildFrameData(frames.length, mediaTimeSec, poses, previousSide);
       previousSide = built.side;
       frames.push(built.frame);
+      thumbnails.push(captureGrayscale());
 
       const pct = Math.min(99, Math.round(20 + (mediaTimeSec / Math.max(durationSec, 0.1)) * 79));
       onProgress({ stage: "tracking", percent: pct, framesProcessed: frames.length });
@@ -559,13 +596,35 @@ export async function trackVideoPose(
       );
     }
 
+    // Backfill single-frame "unknown" facing gaps using video-wide majority direction
+    let leftVotes = 0;
+    let rightVotes = 0;
+    for (const f of frames) {
+      if (f.facing === "left") leftVotes += 1;
+      else if (f.facing === "right") rightVotes += 1;
+    }
+    const majorityFacing: "left" | "right" | "unknown" =
+      leftVotes === 0 && rightVotes === 0
+        ? "unknown"
+        : rightVotes >= leftVotes
+          ? "right"
+          : "left";
+    if (majorityFacing !== "unknown") {
+      for (const f of frames) {
+        if (f.facing === "unknown") {
+          f.facing = majorityFacing;
+        }
+      }
+    }
+
     const fpsEstimate =
-      durationSec > 0 ? Number((frames.length / durationSec).toFixed(1)) : TARGET_ANALYSIS_FPS;
+      durationSec > 0 ? Number((frames.length / durationSec).toFixed(1)) : targetFps;
 
     onProgress({ stage: "ready", percent: 100, framesProcessed: frames.length });
 
     return {
       frames,
+      thumbnails,
       durationSec,
       width,
       height,

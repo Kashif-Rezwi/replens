@@ -13,7 +13,7 @@
 |---|---|---|
 | Phase 0: Initialization & Strict Audit | Drafted `AGENTS.md`, workflow, architecture, spec, and tracking stubs; then audited all 7 docs strictly against the PDF | Caught unverified Phase 0 PDF read, missing `.context/` `.gitignore`, layer-by-layer plan risk, LLM-assigned verdict risk, and citation mislabels; verified every quote and `Ref = PDF - 3` page programmatically via `pdftotext` |
 | Slice 1: Scaffold, Types, Upload & Pose Overlay | Scaffolded Next.js 15/TS/Tailwind, `src/lib/types.ts`, `poseTracker.ts`, `VideoUploader.tsx`, `AnnotatedPlayer.tsx` | Caught & fixed MediaPipe `PoseLandmarker` singleton timestamp/state collision across multiple video uploads, WASM CDN version mismatch (`0.10.22-rc` → `0.10.35`), and detached-video `rVFC` throttling |
-| Slice 2: Barbell Tracker, Biomechanics & Reps | *Pending* | *Pending* |
+| Slice 2: Barbell Tracker, Biomechanics & Reps | Built `barTracker.ts`, `occlusion.ts`, `repSegmenter.ts`, unit tests, and bar/rep/JSON inspection UI | Verified portrait 9:16 pixel-aspect correction in both angle math and circular plate-occlusion math via dedicated unit tests; guarded `repSegmenter` ascent baseline against raw missing hip frames; verified static-rack rejection & zero shoulder-proxy fallback |
 | Slice 3: Deterministic Evaluator, `/api/analyze` & Report | *Pending* | *Pending* |
 | Slice 4: Gatekeeper, Quality Gate & Failure States | *Pending* | *Pending* |
 | Slice 5: Evidence, Deliverables & Optional Deploy | *Pending* | *Pending* |
@@ -42,6 +42,15 @@
 - **What AI produced:** Put `abortRef.current?.abort()` inside `useEffect(..., [videoUrl])` cleanup in `page.tsx`, and assigned `video.src = videoUrl` + `crossOrigin = "anonymous"` before attaching `loadedmetadata` listeners (plus positioned the hidden sampling `<video>` offscreen at `left: -9999px; opacity: 0`).
 - **How it was caught:** Real-browser testing on the first video drop: drop #1 silently aborted itself on the `setVideoUrl` re-render, and drop #2 stalled at `5% (Loading video...)`.
 - **Fix applied & verification:** Switched `page.tsx` cleanup to unmount-only `useEffect(..., [])` with `videoUrlRef`; attached `loadedmetadata`/`error`/`abort` listeners + 15s timeout *before* setting `src` and calling `load()`; removed `crossOrigin` on local `blob:` URLs; moved the hidden sampling `<video>` inside the viewport (`2px × 2px`, `opacity: 0.01`) so browsers never throttle `rVFC`. Verified with `npx tsc --noEmit` and `npm run build`.
+
+### Entry 4 — 30 fps interval-aliasing throttling tracking to `~9.9 fps` + multi-rep dropout/smoothing miss (Slice 2 diagnostic audit)
+- **Phase / Area:** Slice 2 (`src/lib/vision/poseTracker.ts`, `src/lib/vision/repSegmenter.ts`, `src/components/AnnotatedPlayer.tsx`)
+- **What AI produced:**
+  1. Compared `mediaTime - lastSampledMediaTime >= 1 / 15` (`66.67 ms`) with zero tolerance; on a 30 fps video (`33.33 ms/frame`), 2-frame deltas of `66.6 ms` missed the threshold and skipped to every 3rd frame (`~9.9 fps`).
+  2. Used a fixed 5-frame smoothing window (`~0.50 s` at `9.9 fps`), only bridged `<= 3`-frame gaps, and skipped any candidate peak touching a `null` gap—causing a 2-rep test clip to detect only 1 rep (`frames 45–74`).
+  3. Emitted `headTiltDeg` when `ear`/`nose` were `estimated` (or inverted via `Math.abs(forwardDx)`) and displayed `Back 64.1°` without `(est.)` when the shoulder was occluded by the plate.
+- **How it was caught:** Real-video testing on `Back Squat (side view).mp4` (608×1080 portrait, 7.92 s) followed by a line-by-line read-only code audit.
+- **Fix applied & verification:** Added `0.85×` interval aliasing tolerance (`targetFps = 20` for clips `< 15 s`), relaxed `minTrackingConfidence` to `0.3` (keeping `OBSERVED_VISIBILITY_THRESHOLD = 0.65` strict), backfilled video-wide majority `facing`, switched `repSegmenter` to time-aware `0.25 s` smoothing + `0.4 s` gap bridging + per-rep heel baseline + strict `observed` `headTiltDeg` + `low_fps` quality warning, added circular-masked ZNCC with spatial penalty + 3-frame median smoothing in `barTracker.ts`, and moved controls/legend outside the video with explicit `(est.)` indicators. Verified with 11 passing Vitest tests, `npx tsc --noEmit`, and `npm run build`.
 
 ## 4. Selected Prompts / Agent Traces (Optional Highlights)
 
