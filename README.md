@@ -4,7 +4,7 @@ Automated, document-grounded exercise form analysis in the browser.
 
 Upload a side-view barbell squat video to track body landmarks, barbell path, repetitions, and bottom positions locally on your device, then receive per-repetition coaching feedback grounded strictly in a standalone, live-editable rulebook (`skills/barbell-squat.json`).
 
-> **Live Demo:** `[Add deployed URL after Vercel deploy, or run locally below]`
+> **Live Demo:** [https://replens-ochre.vercel.app](https://replens-ochre.vercel.app) *(use **Session Rule Override** to test live rule edits in production, or edit `skills/barbell-squat.json` directly on disk when running locally)*
 
 ## What Replens Does
 
