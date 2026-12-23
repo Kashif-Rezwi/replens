@@ -278,6 +278,44 @@ async function callGeminiOnce(params: {
   }
 }
 
+/**
+ * Deterministic-only fallback report used strictly when GEMINI_API_KEY is configured
+ * but all upstream Gemini models fail (e.g., transient 503 outage or timeout).
+ * Preserves 100% of deterministic verdicts, measurements, and PDF citations honestly.
+ */
+export function buildDeterministicFallbackSynthesis(
+  evaluation: DeterministicEvaluation,
+  loadedSkill: LoadedSkill,
+  errorDetail: string
+): {
+  overallSummary: string;
+  keyTakeaways: string[];
+  itemMap: Map<string, { explanation: string; actionableFeedback: string }>;
+  fallbackDisclosure: string;
+} {
+  const meets = evaluation.findings.filter((f) => f.status === "meets_standard").length;
+  const fails = evaluation.findings.filter((f) => f.status === "does_not_meet_standard").length;
+  const cannotAssess = evaluation.findings.filter((f) => f.status === "cannot_assess").length;
+
+  const overallSummary = `Deterministic evaluation completed across ${evaluation.repCount} ${
+    evaluation.repCount === 1 ? "rep" : "reps"
+  } (${meets} meets standard, ${fails} does not meet, ${cannotAssess} cannot assess) using ${
+    loadedSkill.skill.sourceDocument
+  }. Live AI narrative synthesis was temporarily unavailable, so each card displays its deterministic measurement and document-grounded guidance directly.`;
+
+  const keyTakeaways: string[] = [
+    `Graded findings: ${meets} met configured engineering heuristics and ${fails} exceeded configured limits.`,
+    `${cannotAssess} checks were marked Cannot assess due to camera angle, occlusion, or tracking uncertainty—verify those visually or from an unobstructed angle.`,
+  ];
+
+  return {
+    overallSummary,
+    keyTakeaways,
+    itemMap: new Map(),
+    fallbackDisclosure: `Deterministic fallback active: upstream Gemini synthesis was temporarily unavailable (${errorDetail.slice(0, 140)}). Verdicts, measurements, and PDF citations remain fully deterministic.`,
+  };
+}
+
 export interface SynthesisTimingContext {
   loadSkillMs?: number;
   evaluateRulesMs?: number;
@@ -384,29 +422,46 @@ export async function synthesizeFeedback(
 
   const latencyMs = Date.now() - startMs;
 
+  let overallSummary: string;
+  let keyTakeaways: string[];
+  let itemByKey: Map<string, { explanation: string; actionableFeedback: string }>;
+  let fallbackDisclosure: string | null = null;
+
   if (!rawText) {
-    throw new SynthesisError(
-      "api_request_failed",
-      `Gemini synthesis failed across active models (${attemptErrors.join(" | ").slice(0, 320)})`,
-      502
+    const fb = buildDeterministicFallbackSynthesis(
+      evaluation,
+      loadedSkill,
+      attemptErrors.join(" | ") || "empty model output"
     );
+    overallSummary = fb.overallSummary;
+    keyTakeaways = fb.keyTakeaways;
+    itemByKey = fb.itemMap;
+    fallbackDisclosure = fb.fallbackDisclosure;
+    modelUsed = "deterministic-fallback";
+    thinkingConfigUsed = "n/a (upstream unavailable)";
+    inputTokens = 0;
+    outputTokens = 0;
+  } else {
+    try {
+      const json: unknown = JSON.parse(rawText);
+      const parsedOutput = LlmSynthesisOutputSchema.parse(json);
+      overallSummary = parsedOutput.overallSummary;
+      keyTakeaways = parsedOutput.keyTakeaways;
+      itemByKey = new Map(parsedOutput.items.map((item) => [item.key, item]));
+    } catch (err) {
+      const fb = buildDeterministicFallbackSynthesis(
+        evaluation,
+        loadedSkill,
+        `Invalid structured JSON from ${modelUsed}: ${err instanceof Error ? err.message : "parse error"}`
+      );
+      overallSummary = fb.overallSummary;
+      keyTakeaways = fb.keyTakeaways;
+      itemByKey = fb.itemMap;
+      fallbackDisclosure = fb.fallbackDisclosure;
+      modelUsed = "deterministic-fallback";
+      thinkingConfigUsed = "n/a (schema fallback)";
+    }
   }
-
-  let parsedOutput: z.infer<typeof LlmSynthesisOutputSchema>;
-  try {
-    const json: unknown = JSON.parse(rawText);
-    parsedOutput = LlmSynthesisOutputSchema.parse(json);
-  } catch (err) {
-    throw new SynthesisError(
-      "invalid_model_output",
-      `Model (${modelUsed}) returned invalid structured JSON: ${
-        err instanceof Error ? err.message : "parse error"
-      }`,
-      502
-    );
-  }
-
-  const itemByKey = new Map(parsedOutput.items.map((item) => [item.key, item]));
 
   // Merge LLM prose strictly onto per-rep findings; render non-side-view rules deterministically (0 tokens)
   const findings: Finding[] = evaluation.findings.map((det) => {
@@ -438,19 +493,23 @@ export async function synthesizeFeedback(
     };
   });
 
+  const disclosures = [...evaluation.disclosures];
+  if (loadedSkill.source === "session_override") {
+    disclosures.push(
+      `Session rule override active: evaluation used an in-browser edited copy of skills/${loadedSkill.skill.skillId}.json.`
+    );
+  }
+  if (fallbackDisclosure) {
+    disclosures.push(fallbackDisclosure);
+  }
+
   const report: AssessmentReport = {
     exerciseId: evaluation.exerciseId,
     skillHash: loadedSkill.skillVersionHash,
-    overallSummary: parsedOutput.overallSummary,
-    keyTakeaways: parsedOutput.keyTakeaways,
+    overallSummary,
+    keyTakeaways,
     repCount: evaluation.repCount,
-    disclosures:
-      loadedSkill.source === "session_override"
-        ? [
-            ...evaluation.disclosures,
-            `Session rule override active: evaluation used an in-browser edited copy of skills/${loadedSkill.skill.skillId}.json.`,
-          ]
-        : evaluation.disclosures,
+    disclosures,
     findings,
   };
 
@@ -461,14 +520,16 @@ export async function synthesizeFeedback(
     thinkingConfigUsed,
     inputTokens,
     outputTokens,
-    estimatedCostUsd: estimateCostUsd(modelUsed, inputTokens, outputTokens),
+    estimatedCostUsd: fallbackDisclosure ? 0 : estimateCostUsd(modelUsed, inputTokens, outputTokens),
     loadSkillMs: timing?.loadSkillMs,
     evaluateRulesMs: timing?.evaluateRulesMs,
     latencyMs,
-    llmSynthesizedCount: llmItemCount,
-    deterministicOnlyCount: deterministicOnlyFindings.length,
+    llmSynthesizedCount: fallbackDisclosure ? 0 : llmItemCount,
+    deterministicOnlyCount: fallbackDisclosure
+      ? evaluation.findings.length
+      : deterministicOnlyFindings.length,
     rawPromptPreview: userPrompt.slice(0, 4000),
-    rawModelOutput: rawText,
+    rawModelOutput: rawText || JSON.stringify({ fallback: true, errors: attemptErrors }),
   };
 
   return { report, telemetry };

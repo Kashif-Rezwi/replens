@@ -28,20 +28,27 @@ src/
       skill/route.ts              # GET: live skill JSON & SHA-256 version hash
   lib/
     types.ts                      # Canonical TypeScript contracts
+    schemas/
+      videoMetrics.ts             # Shared Zod request schemas for /api/detect and /api/analyze
     vision/
       poseTracker.ts              # Browser MediaPipe Heavy WASM + stepped-seek sampler + frontal check
       barTracker.ts               # Inner-core frozen-seed ZNCC plate tracker (1-click seed fallback)
       occlusion.ts                # Outer-disc plate occlusion downgrade (observed -> estimated)
-      repSegmenter.ts             # Deterministic rep segmentation, Fig. 2-5 angles, scale-collapse guard
+      geometry.ts                 # Pure 2D angle/segment math, scale-collapse guard & motion signals
+      repSegmenter.ts             # Deterministic hip-Y rep segmentation & VideoMetrics assembly
     eval/
-      loadSkill.ts                # Fresh-from-disk reader, Zod schema validation, SHA-256 hash
+      loadSkill.ts                # Fresh-from-disk reader (safe skillId path guard), Zod + SHA-256 hash
       detectSuitability.ts        # Deterministic suitability gate (suitable / warnings / unsuitable)
-      evaluateRules.ts            # Pure deterministic rule grader & per-rule uncertainty filter
-      synthesizeFeedback.ts       # @google/genai structured JSON coaching synthesis (temp=0)
+      evaluateRules.ts            # Pure deterministic rule grader & declarative uncertainty filter
+      synthesizeFeedback.ts       # @google/genai structured JSON coaching synthesis (temp=0 + fallback)
   components/
     VideoUploader.tsx             # Consumer upload UI, format/length validation, recording tips
-    AnnotatedPlayer.tsx           # Synced <video> + <canvas> overlay, bar path, 1-click seed, raw JSON drawer
-    ReportPanel.tsx               # Overall summary, per-rep cards, clickable timestamps, live diff banner
+    AnnotatedPlayer.tsx           # Synced <video> + rVFC playback, controls, 1-click seed, rep jumps
+    UnsuitableGateCard.tsx        # Honest rejection card with re-recording tips & inspect toggle
+    player/
+      drawOverlay.ts              # Pure 2D <canvas> overlay renderer (skeleton, bar path, plate disc)
+      TechnicalDetailsDrawer.tsx  # Collapsible frame/LLM telemetry, heuristic keys & JSON exports
+    ReportPanel.tsx               # Overall summary, shimmer skeletons, per-rep cards & live diff banner
 docs/
   architecture.md                 # System flow, module map, and data contracts
   EVIDENCE.md                     # Real-video verification & live rule-edit proof

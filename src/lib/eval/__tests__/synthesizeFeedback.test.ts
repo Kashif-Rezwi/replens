@@ -3,6 +3,7 @@ import { evaluateRules } from "@/lib/eval/evaluateRules";
 import { loadSkillFromDisk } from "@/lib/eval/loadSkill";
 import {
   buildCompactPrompt,
+  buildDeterministicFallbackSynthesis,
   buildDeterministicVideoExplanation,
 } from "@/lib/eval/synthesizeFeedback";
 import { buildCommonSampleMetrics } from "@/lib/eval/__tests__/fixtures";
@@ -47,5 +48,17 @@ describe("synthesizeFeedback helpers (offline)", () => {
     const text = buildDeterministicVideoExplanation(stance!);
     expect(text).toContain("Ref p. 14");
     expect(text).toContain("side-view camera");
+  });
+
+  it("builds a transparent deterministic fallback summary when all upstream LLM models fail", async () => {
+    const loaded = await loadSkillFromDisk();
+    const evaluation = evaluateRules(buildCommonSampleMetrics(), loaded.skill);
+
+    const fb = buildDeterministicFallbackSynthesis(evaluation, loaded, "503 UNAVAILABLE");
+    expect(fb.overallSummary).toContain("4 meets standard");
+    expect(fb.overallSummary).toContain("18 cannot assess");
+    expect(fb.keyTakeaways.length).toBeGreaterThanOrEqual(2);
+    expect(fb.fallbackDisclosure).toContain("Deterministic fallback active");
+    expect(fb.fallbackDisclosure).toContain("503 UNAVAILABLE");
   });
 });
