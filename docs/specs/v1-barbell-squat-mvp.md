@@ -137,7 +137,7 @@ Each slice ends with a live check on a real video—no waiting until the end to 
 
 ## Remaining open items before Slice 1
 
-1. **LLM API provider & SDK (`[YOUR_LLM_SDK]`):** Which provider API key will we use for `/api/detect` and `/api/analyze`—**Google Gemini (`@google/genai`, `gemini-2.5-flash`)** or **OpenAI (`openai`, `gpt-4.1-mini` / `gpt-4o-mini`)**?
+1. **LLM API provider & SDK:** Which provider API key will we use for `/api/detect` and `/api/analyze`—**Google Gemini (`@google/genai`, `gemini-2.5-flash`)** or **OpenAI (`openai`, `gpt-4.1-mini` / `gpt-4o-mini`)**?
 2. **Package manager:** `pnpm` (`11.24.0`) or `npm` (`10.9.3`)?
 3. **Common sample video file:** Do you want to download `https://www.youtube.com/shorts/TRvg083BrXY` locally into `.context/` (gitignored) for Slice 1 real-video verification, or should we check `yt-dlp` locally when starting Slice 1?
 
