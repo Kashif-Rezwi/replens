@@ -28,12 +28,12 @@
 | Phase / Slice | Planned Budget | Actual Time | Notes |
 |---|---|---|---|
 | Phase 0: Repo init, PDF verification & strict audit | — | ~35 min | Initialized workflow/architecture/spec/stubs; caught unverified PDF read during strict audit; verified all quotes & Ref pp. 1–35 via `pdftotext`; moved PDF to gitignored `.context/` and purged from git history |
-| Slice 1: Scaffold, types, skill file, upload & pose overlay | ~60 min | *Pending* | Real-video gate on `TRvg083BrXY` |
+| Slice 1: Scaffold, types, upload & synced pose overlay | ~60 min | ~30 min | Next.js 15 + TS + Tailwind 4 + `@mediapipe/tasks-vision@0.10.35`; `src/lib/types.ts`, `poseTracker.ts` (`rVFC` + fallback), `VideoUploader.tsx`, `AnnotatedPlayer.tsx`; fixed live-test `useEffect` abort + metadata race + playback sync cleanup; `tsc` & `next build` pass |
 | Slice 2: Barbell tracker (45m cap), biomechanics & reps | ~75 min | *Pending* | Real-video gate on `TRvg083BrXY` |
 | Slice 3: Deterministic evaluator, `/api/analyze`, report & live-edit diff | ~60 min | *Pending* | Real-video + live rule-edit gate |
 | Slice 4: `/api/detect`, pose quality gate & failure states | ~50 min | *Pending* | Real-video gate on difficult/unsuitable clip |
 | Slice 5: Evidence capture, deliverables & optional deploy | ~45 min | *Pending* | Final checks & docs |
-| **Total** | **~4–6 hours** | **~35 min logged** | *Update continuously as slices complete* |
+| **Total** | **~4–6 hours** | **~65 min logged** | *Update continuously as slices complete* |
 
 ## 4. Approximate Build & Per-Video Costs
 

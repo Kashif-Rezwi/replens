@@ -1,0 +1,167 @@
+/**
+ * Canonical data contracts for Replens.
+ * Field names match docs/architecture.md#data-contracts verbatim.
+ */
+
+export type PointStatus = "observed" | "estimated" | "missing";
+
+export interface LandmarkPoint {
+  x: number; // normalized [0, 1] in displayed frame space
+  y: number; // normalized [0, 1] in displayed frame space
+  visibility: number; // raw MediaPipe visibility [0, 1]
+  status: PointStatus; // downgraded to "estimated" if inside tracked plate disc or below threshold
+  reason?: string; // e.g. "occluded_by_plate", "low_visibility", "out_of_frame"
+}
+
+export interface BarTrackPoint {
+  x: number;
+  y: number;
+  radiusNorm?: number; // estimated plate disc radius (normalized to frame width) for occlusion masking
+  confidence: number; // [0, 1]
+  status: PointStatus; // never "observed" from a shoulder proxy
+  source: "auto_plate" | "manual_seed_plate" | "unavailable";
+}
+
+export interface FrameData {
+  frameIndex: number;
+  mediaTimeSec: number; // actual decoded timestamp from requestVideoFrameCallback
+  facing: "left" | "right" | "unknown";
+  landmarks: {
+    shoulder: LandmarkPoint;
+    hip: LandmarkPoint;
+    knee: LandmarkPoint;
+    ankle: LandmarkPoint;
+    heel: LandmarkPoint;
+    footIndex: LandmarkPoint;
+    ear: LandmarkPoint;
+    nose: LandmarkPoint;
+  };
+  bar: BarTrackPoint;
+}
+
+export interface VideoQualityDiagnostics {
+  personCountMode: number; // 0, 1, or >1
+  sideViewRatio: number; // fraction of frames matching side-view geometry
+  observedCoverage: Record<string, number>; // per-landmark fraction of frames with status === "observed"
+  plateOccludedShoulderFraction: number;
+  feetVisibleFraction: number;
+  framingIssues: string[];
+  passesQualityGate: boolean;
+}
+
+export interface RepMetrics {
+  repNumber: number;
+  startFrame: number;
+  bottomFrame: number;
+  endFrame: number;
+  startTimeSec: number;
+  bottomTimeSec: number;
+  endTimeSec: number;
+  // Deterministic measurements (null if required landmarks were missing/occluded)
+  depthDeltaNorm: number | null; // (hip.y - knee.y) / thighLength at bottom; >0 means hip below knee
+  depthBorderline: boolean; // true when within landmark-offset margin near parallel
+  backAngleBottomDeg: number | null; // torso plane vs horizontal floor (Figure 2-5)
+  hipAngleBottomDeg: number | null; // torso plane vs femur (Figure 2-5)
+  kneeAngleBottomDeg: number | null; // femur vs tibia (Figure 2-5)
+  backAngleAscentDeltaDeg: number | null; // change in back angle during initial ascent
+  bottomDwellSec: number | null;
+  barHorizontalDriftFootRatio: number | null; // max horizontal bar range / observed foot length
+  barMidfootOffsetFootRatio: number | null; // mean (bar.x - midfoot.x) / foot length (signed forward)
+  kneeForwardOfToeFootRatio: number | null; // (knee.x - footIndex.x) / foot length at bottom
+  heelLiftNorm: number | null;
+  headTiltDeg: number | null;
+  bottomLandmarkStatuses: Record<string, PointStatus>;
+  barTrackStatus: PointStatus;
+  uncertainties: string[];
+}
+
+export interface VideoMetrics {
+  videoId: string;
+  durationSec: number;
+  width: number;
+  height: number;
+  fpsEstimate: number;
+  frameCount: number;
+  manualStepsUsed: string[]; // e.g. ["manual_seed_plate"] — always disclosed
+  quality: VideoQualityDiagnostics;
+  reps: RepMetrics[];
+}
+
+export interface GatekeeperResult {
+  exercise: "barbell-squat" | "other" | "none";
+  supported: boolean;
+  cameraView: "side" | "front" | "rear" | "oblique" | "unclear";
+  suitability: "suitable" | "degraded" | "unsuitable";
+  reasons: string[];
+}
+
+export interface EngineeringHeuristic {
+  id: string;
+  metricField: keyof RepMetrics;
+  operator: "gt" | "gte" | "lt" | "lte" | "between";
+  value: number | [number, number];
+  unit: string;
+  label: "engineering_heuristic"; // mandatory explicit label; never presented as a PDF rule
+  rationale: string;
+  borderlineMargin?: number; // within margin -> cannot_assess
+}
+
+export interface SkillRule {
+  id: string;
+  name: string;
+  citations: string[]; // exact Ref p. 1-35, "<Heading>"[, Figure 2-X]
+  pdfStandard: string; // verbatim or tightly faithful statement from Ref PDF
+  sideView: "assessable" | "conditional" | "not_assessable";
+  conditions: string[]; // required when sideView === "conditional"
+  sideViewReason: string;
+  engineeringHeuristics: EngineeringHeuristic[]; // empty => cannot_assess
+  coachingGuidance: string; // strictly grounded in PDF text
+}
+
+export interface ExerciseSkill {
+  exerciseId: "barbell-squat";
+  version: string;
+  sourceDocument: string;
+  citationRule: string; // Ref page = Combined PDF page - 3
+  rules: SkillRule[];
+}
+
+export type FindingStatus = "meets_standard" | "does_not_meet_standard" | "cannot_assess";
+
+export interface Finding {
+  repNumber: number; // 0 for video-level rules, 1..N for per-rep rules
+  ruleId: string;
+  ruleName: string;
+  citations: string[];
+  status: FindingStatus; // computed deterministically by evaluator.ts
+  timestampSec: number | null;
+  frameIndex: number | null;
+  observedMeasurement: string | null; // human-readable observed value + units, or null
+  basis: "pdf_rule" | "engineering_heuristic" | "insufficient_evidence";
+  heuristicApplied?: string; // populated and labeled whenever basis === "engineering_heuristic"
+  explanation: string; // LLM-synthesized at temp=0 from deterministic verdict + citation
+  actionableFeedback: string; // PDF-grounded coaching cue
+  uncertaintyNote: string | null; // explicit caveat (e.g., plate occlusion, borderline parallel)
+}
+
+export interface AssessmentReport {
+  exerciseId: string;
+  skillHash: string; // SHA-256 of loaded skill JSON for auditability & live-edit diffs
+  overallSummary: string;
+  repCount: number;
+  disclosures: string[]; // e.g., local processing, manual bar seed, engineering heuristics used
+  findings: Finding[];
+}
+
+export interface RuleEditDiff {
+  previousSkillHash: string;
+  currentSkillHash: string;
+  changedFindings: Array<{
+    repNumber: number;
+    ruleId: string;
+    beforeStatus: FindingStatus;
+    afterStatus: FindingStatus;
+    beforeExplanation: string;
+    afterExplanation: string;
+  }>;
+}

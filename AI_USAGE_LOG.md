@@ -12,7 +12,7 @@
 | Phase / Slice | Delegated to AI | Human Inspection & Verification |
 |---|---|---|
 | Phase 0: Initialization & Strict Audit | Drafted `AGENTS.md`, workflow, architecture, spec, and tracking stubs; then audited all 7 docs strictly against the PDF | Caught unverified Phase 0 PDF read, missing `.context/` `.gitignore`, layer-by-layer plan risk, LLM-assigned verdict risk, and citation mislabels; verified every quote and `Ref = PDF - 3` page programmatically via `pdftotext` |
-| Slice 1: Scaffold, Types, Skill & Pose Overlay | *Pending* | *Pending* |
+| Slice 1: Scaffold, Types, Upload & Pose Overlay | Scaffolded Next.js 15/TS/Tailwind, `src/lib/types.ts`, `poseTracker.ts`, `VideoUploader.tsx`, `AnnotatedPlayer.tsx` | Caught & fixed MediaPipe `PoseLandmarker` singleton timestamp/state collision across multiple video uploads, WASM CDN version mismatch (`0.10.22-rc` → `0.10.35`), and detached-video `rVFC` throttling |
 | Slice 2: Barbell Tracker, Biomechanics & Reps | *Pending* | *Pending* |
 | Slice 3: Deterministic Evaluator, `/api/analyze` & Report | *Pending* | *Pending* |
 | Slice 4: Gatekeeper, Quality Gate & Failure States | *Pending* | *Pending* |
@@ -31,11 +31,17 @@
   - Corrected all misattributed headings/quotes, split `back-rigidity` into its own `not_assessable` rule, separated `pdfStandard` from labeled `engineeringHeuristics[]`, and moved status computation to deterministic TypeScript.
   - Moved the PDF to gitignored `.context/AI_Engineer_Hiring_Assignment.pdf`, added `.gitignore`, purged the PDF commit from git history, and confirmed via `git log --all --stat`.
 
-### Entry 2 — *(Add next real implementation/verification mistake caught during Slices 1–5)*
-- **Phase / Area:** *TBD*
-- **What AI produced:** *TBD*
-- **How it was caught:** *TBD*
-- **Fix applied & verification:** *TBD*
+### Entry 2 — MediaPipe `PoseLandmarker` singleton reuse across video uploads + WASM version mismatch (Slice 1)
+- **Phase / Area:** Slice 1 (`src/lib/vision/poseTracker.ts`)
+- **What AI produced:** Initial `poseTracker.ts` cached a single `PoseLandmarker` instance (`runningMode: "VIDEO"`) at module scope across uploads, pinned the WASM CDN URL to `0.10.22-rc.20250304` while `npm install` resolved `0.10.35`, and ran `requestVideoFrameCallback` on a detached `<video>` element not mounted in the DOM.
+- **How it was caught:** Pre-build review of `npm install` resolved package version and MediaPipe `VIDEO`-mode monotonic timestamp / cross-video state requirements. Reusing a `VIDEO`-mode `PoseLandmarker` on a second uploaded video causes a non-monotonic timestamp crash (`Packet timestamp mismatch`) because `mediaTime` resets to `0`.
+- **Fix applied & verification:** Cached only the WASM `FilesetResolver` (`cachedVision`), created and closed a fresh `PoseLandmarker` per video run inside `try/finally`, pinned `MEDIAPIPE_WASM_URL` to exact installed `0.10.35`, and invisibly mounted/cleaned up the hidden `<video>` element during sampling. Verified with `npx tsc --noEmit` and `npm run build`.
+
+### Entry 3 — `useEffect([videoUrl])` cleanup self-aborting active uploads + `loadedmetadata` race (Slice 1 live test)
+- **Phase / Area:** Slice 1 (`src/app/page.tsx`, `src/lib/vision/poseTracker.ts`, `src/components/VideoUploader.tsx`)
+- **What AI produced:** Put `abortRef.current?.abort()` inside `useEffect(..., [videoUrl])` cleanup in `page.tsx`, and assigned `video.src = videoUrl` + `crossOrigin = "anonymous"` before attaching `loadedmetadata` listeners (plus positioned the hidden sampling `<video>` offscreen at `left: -9999px; opacity: 0`).
+- **How it was caught:** Real-browser testing on the first video drop: drop #1 silently aborted itself on the `setVideoUrl` re-render, and drop #2 stalled at `5% (Loading video...)`.
+- **Fix applied & verification:** Switched `page.tsx` cleanup to unmount-only `useEffect(..., [])` with `videoUrlRef`; attached `loadedmetadata`/`error`/`abort` listeners + 15s timeout *before* setting `src` and calling `load()`; removed `crossOrigin` on local `blob:` URLs; moved the hidden sampling `<video>` inside the viewport (`2px × 2px`, `opacity: 0.01`) so browsers never throttle `rVFC`. Verified with `npx tsc --noEmit` and `npm run build`.
 
 ## 4. Selected Prompts / Agent Traces (Optional Highlights)
 

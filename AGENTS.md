@@ -10,14 +10,21 @@ Shared project instructions for AI coding agents working on **Replens**. Keep de
 
 ## Stack, layout & doc map (load just-in-time)
 
-- **Current state:** Docs-only initialization (no `package.json`, app code, or automated tooling yet).
-- **Detected toolchain:** Node `v22.20.0`, `npm 10.9.3`, `pnpm 11.24.0`.
-- **Planned v1 stack (Slice 1+):** Next.js (App Router, TypeScript), Tailwind CSS, browser MediaPipe Pose Landmarker (WASM) with `requestVideoFrameCallback`, deterministic TypeScript biomechanics/bar tracking/rule evaluator, and Next.js API routes (`/api/detect`, `/api/analyze`).
+- **Current state:** Slice 1 implemented (Next.js App Router, TypeScript, Tailwind CSS, `src/lib/types.ts`, browser MediaPipe Pose Landmarker with `requestVideoFrameCallback`, `VideoUploader`, `AnnotatedPlayer`).
+- **Package manager / toolchain:** `npm` (`10.9.3`), Node `v22.20.0`.
+- **Stack:** Next.js 15 (App Router, TypeScript), Tailwind CSS 4, `@mediapipe/tasks-vision` (browser WASM), `zod`, `vitest`.
 
 | Path | Purpose |
 |---|---|
 | `AGENTS.md` | Shared instructions, guardrails, and doc map |
 | `.gitignore` | Ignores `.context/`, `.env*` (except `.env.example`), `node_modules/`, `.next/` |
+| `.env.example` | Environment variable names only (zero secrets) |
+| `package.json` | Dependencies and npm scripts (`dev`, `build`, `typecheck`, `test`) |
+| `src/lib/types.ts` | Canonical TypeScript data contracts (matching `docs/architecture.md`) |
+| `src/lib/vision/poseTracker.ts` | Browser MediaPipe Pose Landmarker (WASM) + `requestVideoFrameCallback` sampler |
+| `src/components/VideoUploader.tsx` | Consumer upload UI, validation, recording tips, progress stepper, error states |
+| `src/components/AnnotatedPlayer.tsx` | `<video>` + `object-contain`/DPR `<canvas>` overlay (`observed` vs. `estimated`) |
+| `src/app/page.tsx` | Main consumer page wiring upload → tracking → synced overlay player |
 | `README.md` | Product-facing overview & setup (zero recruiting copy; expanded in Slice 5) |
 | `docs/development.md` | Two-gear workflow, verification contract, handoffs, Git conventions |
 | `docs/architecture.md` | System architecture, ASCII flow, module map, canonical field-level data contracts |
@@ -27,11 +34,14 @@ Shared project instructions for AI coding agents working on **Replens**. Keep de
 | `docs/EVIDENCE.md` | Real-video evidence (common sample, difficult/unsuitable clip, live rule-edit proof) |
 | `.context/AI_Engineer_Hiring_Assignment.pdf` | Local-only (gitignored) authoritative brief (pp. 1–3) and reference manual (Ref pp. 1–35) |
 
-Update this table and **Commands** as `package.json`, `src/`, and `skills/` land in Slice 1.
-
 ## Commands
 
-No package manifest or automated build/lint/test commands exist yet. Populate this section in Slice 1 once Next.js and Vitest are scaffolded.
+| Task | Command |
+|---|---|
+| Dev server | `npm run dev` |
+| Typecheck | `npx tsc --noEmit` (or `npm run typecheck`) |
+| Unit tests | `npm test` |
+| Production build | `npm run build` |
 
 ## Verification
 
