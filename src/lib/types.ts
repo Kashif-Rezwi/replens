@@ -90,12 +90,31 @@ export interface VideoMetrics {
   reps: RepMetrics[];
 }
 
+export interface DetectMotionSignals {
+  frontalViewRatio: number; // [0, 1] fraction of frames whose shoulder/hip spread indicates front/rear camera view
+  hipVerticalRomThighRatio: number; // max vertical hip displacement normalized to standing thigh length
+  headCroppedFraction: number; // [0, 1] fraction of frames where nose/ear are out of frame or near top edge
+  feetCroppedFraction: number; // [0, 1] fraction of frames where heel/footIndex are missing or out of frame
+}
+
 export interface GatekeeperResult {
   exercise: "barbell-squat" | "other" | "none";
   supported: boolean;
   cameraView: "side" | "front" | "rear" | "oblique" | "unclear";
-  suitability: "suitable" | "degraded" | "unsuitable";
+  suitability: "suitable" | "suitable_with_warnings" | "unsuitable";
   reasons: string[];
+  warnings: string[];
+  guidance: string[];
+  signals: {
+    personCountMode: number;
+    sideViewRatio: number;
+    frontalViewRatio: number;
+    feetVisibleFraction: number;
+    repCount: number;
+    hipVerticalRomThighRatio: number;
+    plateOccludedShoulderFraction: number;
+    fpsEstimate: number;
+  };
 }
 
 export type NumericRepMetricField =

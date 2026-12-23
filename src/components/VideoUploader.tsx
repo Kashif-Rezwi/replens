@@ -179,7 +179,7 @@ export function VideoUploader({
           <span className="text-zinc-200">{MAX_FILE_SIZE_MB} MB</span>
         </p>
         <p className="mt-3 text-xs text-emerald-400/90">
-          Private by design: your video stays on your device and pose tracking runs locally in your browser.
+          Private by design: your video never leaves your device — tracking runs locally in your browser and only compact numeric metrics are sent for grading.
         </p>
       </div>
 

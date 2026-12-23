@@ -91,6 +91,7 @@ export interface PoseTrackingResult {
   personDetectedFrames: number;
   multiPersonFrames: number;
   zeroPersonFrames: number;
+  frontalViewRatio: number; // [0, 1] fraction of valid frames whose shoulder/hip horizontal spread looks front/rear rather than side profile
 }
 
 type VideoWithRVFC = HTMLVideoElement & {
@@ -659,6 +660,42 @@ export async function trackVideoPose(
       buildFrameFromPose(i, rec.mediaTimeSec, rec.pose, lockedSide)
     );
 
+    // Compute frontal/rear view geometry ratio from raw 33-landmark bilateral shoulder & hip spread
+    // Engineering heuristics: in true side view, left/right shoulders & hips overlap horizontally;
+    // in front/rear view, horizontal shoulder spread exceeds ~0.58x torso height or hip spread > ~0.45x.
+    const FRONTAL_SHOULDER_SPREAD_RATIO = 0.58; // engineering heuristic
+    const FRONTAL_HIP_SPREAD_RATIO = 0.45; // engineering heuristic
+    let geometryCheckedFrames = 0;
+    let frontalGeometryFrames = 0;
+    for (const rec of rawRecords) {
+      const p = rec.pose;
+      if (!p) continue;
+      const lSh = p[LM.LEFT_SHOULDER];
+      const rSh = p[LM.RIGHT_SHOULDER];
+      const lHip = p[LM.LEFT_HIP];
+      const rHip = p[LM.RIGHT_HIP];
+      if (!lSh || !rSh || !lHip || !rHip) continue;
+      const avgShX = (lSh.x + rSh.x) * 0.5;
+      const avgShY = (lSh.y + rSh.y) * 0.5;
+      const avgHipX = (lHip.x + rHip.x) * 0.5;
+      const avgHipY = (lHip.y + rHip.y) * 0.5;
+      const torsoPx = Math.hypot((avgShX - avgHipX) * width, (avgShY - avgHipY) * height);
+      if (torsoPx < 20) continue;
+      geometryCheckedFrames += 1;
+      const shSpreadPx = Math.abs(lSh.x - rSh.x) * width;
+      const hipSpreadPx = Math.abs(lHip.x - rHip.x) * width;
+      if (
+        shSpreadPx / torsoPx > FRONTAL_SHOULDER_SPREAD_RATIO ||
+        hipSpreadPx / torsoPx > FRONTAL_HIP_SPREAD_RATIO
+      ) {
+        frontalGeometryFrames += 1;
+      }
+    }
+    const frontalViewRatio =
+      geometryCheckedFrames > 0
+        ? Number((frontalGeometryFrames / geometryCheckedFrames).toFixed(3))
+        : 0;
+
     let leftVotes = 0;
     let rightVotes = 0;
     for (const f of frames) {
@@ -693,6 +730,7 @@ export async function trackVideoPose(
       personDetectedFrames,
       multiPersonFrames,
       zeroPersonFrames,
+      frontalViewRatio,
     };
   } finally {
     videoLandmarker?.close();

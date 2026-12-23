@@ -6,7 +6,9 @@ import { evaluateRules } from "@/lib/eval/evaluateRules";
 import { loadSkillFromDisk, validateSkillOverride, type LoadedSkill } from "@/lib/eval/loadSkill";
 import { SynthesisError, synthesizeFeedback } from "@/lib/eval/synthesizeFeedback";
 
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 30;
 
 const PointStatusSchema = z.enum(["observed", "estimated", "missing"]);
 

@@ -83,8 +83,9 @@ function buildSystemInstruction(): string {
     "2. Ground EVERY explanation and actionableFeedback strictly in that ruleId's ruleReference (std, cue, cites) and the item's reason/obs/lim.",
     "3. NEVER invent numeric cutoffs or claim a heuristic limit came from the PDF. Refer to heuristic limits explicitly as engineering heuristics.",
     "4. NEVER add generic squat advice absent from ruleReference.",
-    "5. Be terse and high-signal: overallSummary = 2 crisp sentences; keyTakeaways = 2–3 short bullets; graded items = 1–2 concise sentences each; cannot_assess items = 1 crisp sentence for explanation and 1 crisp sentence for actionableFeedback (do not name a specific rep number for shared cannot_assess keys).",
-    "6. Cite Ref pages naturally from ruleReference.cites.",
+    "5. CRITICAL HONESTY RULE FOR cannot_assess: NEVER tell the user to 'fix', 'improve', 'hit', or 'commit to' a movement standard (such as depth, back angle, or hip drive) as if they failed it when its lockedStatus is cannot_assess. In overallSummary, keyTakeaways, and cannot_assess items, frame unassessed checks strictly as camera-angle, framing, or manual visual-verification guidance—never as form faults.",
+    "6. Be terse and high-signal: overallSummary = 2 crisp sentences; keyTakeaways = 2–3 short bullets; graded items = 1–2 concise sentences each; cannot_assess items = 1 crisp sentence for explanation and 1 crisp sentence for actionableFeedback (do not name a specific rep number for shared cannot_assess keys).",
+    "7. Cite Ref pages naturally from ruleReference.cites.",
   ].join("\n");
 }
 
@@ -335,7 +336,11 @@ export async function synthesizeFeedback(
         userPrompt,
         useThinkingZero: tryThinkingZero,
       });
-      rawText = response.text ?? "";
+      const text = (response.text ?? "").trim();
+      if (!text) {
+        throw new Error(`Empty response text from ${candidateModel}`);
+      }
+      rawText = text;
       inputTokens = response.usageMetadata?.promptTokenCount ?? null;
       outputTokens = response.usageMetadata?.candidatesTokenCount ?? null;
       modelUsed = candidateModel;
@@ -352,7 +357,11 @@ export async function synthesizeFeedback(
             userPrompt,
             useThinkingZero: false,
           });
-          rawText = retryRes.text ?? "";
+          const retryText = (retryRes.text ?? "").trim();
+          if (!retryText) {
+            throw new Error(`Empty retry response text from ${candidateModel}`);
+          }
+          rawText = retryText;
           inputTokens = retryRes.usageMetadata?.promptTokenCount ?? null;
           outputTokens = retryRes.usageMetadata?.candidatesTokenCount ?? null;
           modelUsed = candidateModel;

@@ -1,10 +1,10 @@
 # Architecture
 
-> **Status:** Planned v1 architecture (docs-only initialization; no application code written yet). Update this guide whenever the implemented shape changes.
+> **Status:** Implemented v1 architecture (Slices 1–4 complete). Keep this guide aligned whenever contracts or module boundaries change.
 
 ## Overview
 
-**Replens** is an exercise-agnostic consumer web application for automated exercise form analysis. Heavy video decoding, pose tracking, barbell tracking, biomechanics math, and rule status evaluation run **deterministically** so assessments are repeatable, inspectable, and zero-GPU on the server. Next.js API routes stay lightweight: `/api/detect` gates exercise/camera view from compact sampled frames, and `/api/analyze` loads the standalone runtime skill file from disk to synthesize cited coaching feedback at `temperature: 0`.
+**Replens** is an exercise-agnostic consumer web application for automated exercise form analysis. Heavy video decoding, pose tracking, barbell tracking, biomechanics math, suitability gating, and rule status evaluation run **deterministically** so assessments are repeatable, privacy-first (zero video frames leave the browser), and zero-GPU on the server. Next.js API routes stay lightweight: `/api/detect` gates exercise/camera view from compact numeric pose/motion signals, and `/api/analyze` loads the standalone runtime skill file fresh from disk to synthesize cited coaching feedback at `temperature: 0`.
 
 In v1, Replens ships **Barbell Squat (side-view)** by loading `skills/barbell-squat.json` directly (no multi-exercise registry over-engineering in v1). Future exercises plug in via new skill files under `/skills/`.
 
@@ -176,8 +176,20 @@ export interface GatekeeperResult {
   exercise: "barbell-squat" | "other" | "none";
   supported: boolean;
   cameraView: "side" | "front" | "rear" | "oblique" | "unclear";
-  suitability: "suitable" | "degraded" | "unsuitable";
+  suitability: "suitable" | "suitable_with_warnings" | "unsuitable";
   reasons: string[];
+  warnings: string[];
+  guidance: string[];
+  signals: {
+    personCountMode: number;
+    sideViewRatio: number;
+    frontalViewRatio: number;
+    feetVisibleFraction: number;
+    repCount: number;
+    hipVerticalRomThighRatio: number;
+    plateOccludedShoulderFraction: number;
+    fpsEstimate: number;
+  };
 }
 
 export interface EngineeringHeuristic {
