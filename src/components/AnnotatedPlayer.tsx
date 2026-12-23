@@ -509,6 +509,46 @@ export function AnnotatedPlayer({
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadPerFrameJson = () => {
+    const payload = JSON.stringify({ fileName, width, height, durationSec, fpsEstimate, timingMethod, barTracking, metrics, frames }, null, 2);
+    const blob = new Blob([payload], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `replens-frames-${fileName.replace(/\.[^.]+$/, "")}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // Expose read-only per-frame debug snapshot for local diagnostic inspection
+  useEffect(() => {
+    const win = window as Window & {
+      __REPLENS_DEBUG__?: {
+        frames: FrameData[];
+        barTracking: BarTrackingResult;
+        metrics: VideoMetrics;
+        width: number;
+        height: number;
+        durationSec: number;
+        fpsEstimate: number;
+        seedPlate: (seed: ManualPlateSeed) => void;
+      };
+    };
+    win.__REPLENS_DEBUG__ = {
+      frames,
+      barTracking,
+      metrics,
+      width,
+      height,
+      durationSec,
+      fpsEstimate,
+      seedPlate: onManualPlateSeed,
+    };
+    return () => {
+      delete win.__REPLENS_DEBUG__;
+    };
+  }, [frames, barTracking, metrics, width, height, durationSec, fpsEstimate, onManualPlateSeed]);
+
   const isPortrait = height > width;
   const seedFrameDisplay = (barTracking.seedFrameIndex ?? 0) + 1;
 
@@ -771,6 +811,13 @@ export function AnnotatedPlayer({
               className="rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:border-zinc-500"
             >
               Download JSON
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadPerFrameJson}
+              className="rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:border-zinc-500"
+            >
+              Export Per-Frame JSON
             </button>
           </div>
         </div>
