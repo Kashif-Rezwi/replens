@@ -1,0 +1,60 @@
+# Build Note — Replens
+
+> Working deliverable log per `.context/AI_Engineer_Hiring_Assignment.pdf` (p. 3). Update incrementally across Slices 1–5; never fabricate numbers.
+
+## 1. Architecture Summary
+
+*To be finalized upon completion of Slice 4. See `docs/architecture.md` for the planned blueprint and field-level data contracts.*
+
+- **Frontend:** Next.js (App Router, TypeScript), Tailwind CSS
+- **Client-side Vision & Biomechanics:** MediaPipe Pose Landmarker (WASM) timed via `requestVideoFrameCallback` + plate-center barbell tracker (45-min cap; fallback: auto plate → 1-click first-frame seed → `cannot_assess`, never shoulder proxy) + deterministic TypeScript pose quality gate & biomechanics
+- **Deterministic Rule Evaluation + Grounded LLM Synthesis:** `/api/analyze` reads `skills/barbell-squat.json` fresh from disk, deterministically computes `meets_standard` / `does_not_meet_standard` / `cannot_assess` in TypeScript, and invokes the LLM at `temperature: 0` solely for PDF-cited explanations and coaching
+- **Exercise & View Gatekeeper:** `/api/detect` (3–5 sampled JPEG frames) paired with client-side deterministic Pose Quality Gate
+- **Runtime Skill:** `skills/barbell-squat.json` (extracted from Ref pp. 1–35 of `.context/AI_Engineer_Hiring_Assignment.pdf`)
+
+## 2. Model, Vision & Tool Choices
+
+| Component | Choice | Rationale | Alternatives Considered |
+|---|---|---|---|
+| Pose Tracking | MediaPipe Pose Landmarker (browser WASM) | Keeps raw video on-device; zero server GPU cost or upload latency | MoveNet, server-side RTMPose/MMPose |
+| Frame Timing | `requestVideoFrameCallback` (+ `currentTime` fallback) | Prevents overlay drift on portrait 9:16 / VFR mobile videos | Fixed-interval `setInterval` / seek-target timestamps |
+| Barbell Tracking | Plate-disc center tracker (45-min cap; 1-click seed fallback; never shoulder proxy) | In side view, near plate center is the true bar axis; explicit fallback prevents fake precision | Browser YOLO/ONNX, shoulder-midpoint proxy |
+| Rule Status Evaluation | Deterministic TypeScript (`evaluator.ts`) | Eliminates LLM run-to-run status drift and makes live rule-edit diffs repeatable | LLM-assigned pass/fail verdicts |
+| Gatekeeper (`/api/detect`) & Coaching Prose (`/api/analyze`) | *TBD — confirm LLM provider SDK before Slice 1* | Fast multimodal frame check + `temperature: 0` structured JSON prose | Gemini 2.5 Flash, OpenAI GPT-4.1-mini / GPT-4o-mini |
+| Hosting | Local launch guaranteed; Vercel optional in Slice 5 | Local launch allows instant on-disk live rule editing during walkthrough | Mandatory cloud deploy |
+
+## 3. Actual Time Spent
+
+| Phase / Slice | Planned Budget | Actual Time | Notes |
+|---|---|---|---|
+| Phase 0: Repo init, PDF verification & strict audit | — | ~35 min | Initialized workflow/architecture/spec/stubs; caught unverified PDF read during strict audit; verified all quotes & Ref pp. 1–35 via `pdftotext`; moved PDF to gitignored `.context/` and purged from git history |
+| Slice 1: Scaffold, types, skill file, upload & pose overlay | ~60 min | *Pending* | Real-video gate on `TRvg083BrXY` |
+| Slice 2: Barbell tracker (45m cap), biomechanics & reps | ~75 min | *Pending* | Real-video gate on `TRvg083BrXY` |
+| Slice 3: Deterministic evaluator, `/api/analyze`, report & live-edit diff | ~60 min | *Pending* | Real-video + live rule-edit gate |
+| Slice 4: `/api/detect`, pose quality gate & failure states | ~50 min | *Pending* | Real-video gate on difficult/unsuitable clip |
+| Slice 5: Evidence capture, deliverables & optional deploy | ~45 min | *Pending* | Final checks & docs |
+| **Total** | **~4–6 hours** | **~35 min logged** | *Update continuously as slices complete* |
+
+## 4. Approximate Build & Per-Video Costs
+
+- **Build-time AI / tooling cost:** *Record actual approximate spend during development.*
+- **Per-video runtime API cost:** *Unverified rough estimate: ~$0.002–$0.01/video (measure exact input/output tokens during Slice 5 testing).*
+  - `/api/detect` (3–5 sampled JPEG frames, estimated `<500 KB` payload — measure in Slice 5): *Pending measurement*
+  - `/api/analyze` (skill JSON + compact `VideoMetrics` JSON, estimated `<100 KB` payload — measure in Slice 5): *Pending measurement*
+  - Video processing / pose tracking compute: **$0.00** (runs client-side in user's browser)
+
+## 5. Disclosures (Manual Steps & Mocked Components)
+
+- **Mocked components:** None planned (explicitly disclose here and in UI if any mock is ever introduced).
+- **Manual steps:**
+  - Local download of the YouTube Short common sample (`TRvg083BrXY`) for file upload (v1 does not run server-side YouTube downloading).
+  - Optional 1-click first-frame plate seed if automatic plate tracking cannot lock reliably (disclosed both in UI and in `AssessmentReport.disclosures`).
+- **Engineering heuristics:** Where Ref pp. 1–35 state qualitative criteria without numeric cutoffs, Replens separates verbatim `pdfStandard` from explicitly labeled `engineeringHeuristics[]` (never presented as PDF rules) and returns `cannot_assess` whenever no measurable threshold applies.
+
+## 6. Key Trade-Offs
+
+*Expand across Slices 1–5 (initial locked trade-offs: client-side 2D side-view tracking over server 3D/GPU pipelines; deterministic status evaluation + `temperature: 0` LLM prose over free-form LLM verdicts; no overlay toggles and optional Vercel deploy to protect the 4–6h budget).*
+
+## 7. Known Limitations & Unfinished Work
+
+*Expand across Slices 1–5 (confirmed structural limits: frontal-plane criteria `stance-width-toe-angle`, `knees-out-tracking`, `grip-width-symmetry`, `wrist-elbow-grip`, `back-rigidity`, `breathing-bracing`, and plate-occluded `bar-placement` return `cannot_assess` from side view; MediaPipe hip/knee joint centers differ slightly from Figure 2-1 shorts crease / patella top so borderline depth returns `cannot_assess`; PDF defines low-bar squat only).*
