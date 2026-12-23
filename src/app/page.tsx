@@ -1,8 +1,16 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnnotatedPlayer } from "@/components/AnnotatedPlayer";
+import { ReportPanel } from "@/components/ReportPanel";
 import { VideoUploader } from "@/components/VideoUploader";
+import type {
+  AnalyzeApiResponse,
+  AnalyzeTelemetry,
+  AssessmentReport,
+  RuleEditDiff,
+  VideoMetrics,
+} from "@/lib/types";
 import { trackBarbell, type ManualPlateSeed } from "@/lib/vision/barTracker";
 import { applyPlateOcclusion } from "@/lib/vision/occlusion";
 import {
@@ -11,6 +19,38 @@ import {
   type PoseTrackingResult,
 } from "@/lib/vision/poseTracker";
 import { computeVideoMetrics, flagAnatomicalScaleCollapse } from "@/lib/vision/repSegmenter";
+
+function computeRuleEditDiff(
+  previous: AssessmentReport,
+  current: AssessmentReport
+): RuleEditDiff {
+  const prevMap = new Map(
+    previous.findings.map((f) => [`${f.repNumber}:${f.ruleId}`, f])
+  );
+  const changedFindings: RuleEditDiff["changedFindings"] = [];
+
+  for (const nextF of current.findings) {
+    const key = `${nextF.repNumber}:${nextF.ruleId}`;
+    const prevF = prevMap.get(key);
+    if (prevF && prevF.status !== nextF.status) {
+      changedFindings.push({
+        repNumber: nextF.repNumber,
+        ruleId: nextF.ruleId,
+        ruleName: nextF.ruleName,
+        beforeStatus: prevF.status,
+        afterStatus: nextF.status,
+        beforeExplanation: prevF.explanation,
+        afterExplanation: nextF.explanation,
+      });
+    }
+  }
+
+  return {
+    previousSkillHash: previous.skillHash,
+    currentSkillHash: current.skillHash,
+    changedFindings,
+  };
+}
 
 export default function HomePage() {
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -22,13 +62,39 @@ export default function HomePage() {
   const [error, setError] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
 
+  // Slice 3: Server-side document-grounded assessment state
+  const [report, setReport] = useState<AssessmentReport | null>(null);
+  const [telemetry, setTelemetry] = useState<AnalyzeTelemetry | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analyzeError, setAnalyzeError] = useState<string | null>(null);
+  const [lastDiff, setLastDiff] = useState<RuleEditDiff | null>(null);
+  const [rerunNotice, setRerunNotice] = useState<string | null>(null);
+  const [skillOverrideJson, setSkillOverrideJson] = useState<string | undefined>(undefined);
+  const [externalSeekRequest, setExternalSeekRequest] = useState<{
+    timeSec: number;
+    nonce: number;
+  } | null>(null);
+
   const abortRef = useRef<AbortController | null>(null);
+  const analyzeAbortRef = useRef<AbortController | null>(null);
   const videoUrlRef = useRef<string | null>(null);
+  const latestReportRef = useRef<AssessmentReport | null>(null);
+  const skillOverrideRef = useRef<string | undefined>(undefined);
+  const playerSectionRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    latestReportRef.current = report;
+  }, [report]);
+
+  useEffect(() => {
+    skillOverrideRef.current = skillOverrideJson;
+  }, [skillOverrideJson]);
 
   // Unmount-only cleanup: never abort an active upload when videoUrl state updates
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      analyzeAbortRef.current?.abort();
       if (videoUrlRef.current) {
         URL.revokeObjectURL(videoUrlRef.current);
         videoUrlRef.current = null;
@@ -38,6 +104,7 @@ export default function HomePage() {
 
   const handleVideoValidated = async (file: File, nextUrl: string) => {
     abortRef.current?.abort();
+    analyzeAbortRef.current?.abort();
     if (videoUrlRef.current) {
       URL.revokeObjectURL(videoUrlRef.current);
     }
@@ -51,6 +118,11 @@ export default function HomePage() {
     setVideoId(`vid-${Date.now()}`);
     setRawTracking(null);
     setManualSeed(undefined);
+    setReport(null);
+    setTelemetry(null);
+    setAnalyzeError(null);
+    setLastDiff(null);
+    setRerunNotice(null);
     setError(null);
     setProgress({ stage: "loading_video", percent: 5 });
     setIsProcessing(true);
@@ -75,11 +147,7 @@ export default function HomePage() {
   const analysis = useMemo(() => {
     if (!rawTracking) return null;
 
-    const barTracking = trackBarbell(
-      rawTracking.frames,
-      rawTracking.thumbnails,
-      manualSeed
-    );
+    const barTracking = trackBarbell(rawTracking.frames, rawTracking.thumbnails, manualSeed);
     const aspectRatio = rawTracking.width / Math.max(1, rawTracking.height);
     const occludedFrames = applyPlateOcclusion(rawTracking.frames, barTracking.points, aspectRatio);
     const frames = flagAnatomicalScaleCollapse(
@@ -103,6 +171,113 @@ export default function HomePage() {
     return { barTracking, frames, metrics };
   }, [rawTracking, manualSeed, videoId]);
 
+  const runServerAnalysis = useCallback(
+    async (
+      metrics: VideoMetrics,
+      options: { isRerun: boolean; overrideJson?: string }
+    ) => {
+      analyzeAbortRef.current?.abort();
+      const controller = new AbortController();
+      analyzeAbortRef.current = controller;
+
+      setIsAnalyzing(true);
+      setAnalyzeError(null);
+      if (!options.isRerun) {
+        setLastDiff(null);
+        setRerunNotice(null);
+      }
+
+      const previousReport = options.isRerun ? latestReportRef.current : null;
+
+      try {
+        const res = await fetch("/api/analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          cache: "no-store",
+          signal: controller.signal,
+          body: JSON.stringify({
+            metrics,
+            ...(options.overrideJson ? { skillOverride: options.overrideJson } : {}),
+          }),
+        });
+
+        const data = (await res.json()) as Partial<AnalyzeApiResponse> & {
+          message?: string;
+        };
+
+        if (!res.ok || !data.report || !data.telemetry) {
+          throw new Error(data.message ?? `Analysis failed (HTTP ${res.status}).`);
+        }
+
+        if (controller.signal.aborted) return;
+
+        setReport(data.report);
+        setTelemetry(data.telemetry);
+
+        if (previousReport) {
+          const diff = computeRuleEditDiff(previousReport, data.report);
+          setLastDiff(diff);
+          if (diff.changedFindings.length > 0) {
+            setRerunNotice(null);
+          } else if (diff.previousSkillHash !== diff.currentSkillHash) {
+            setRerunNotice(
+              `Skill reloaded (${diff.previousSkillHash} → ${diff.currentSkillHash}): 0 finding status changes on this video.`
+            );
+          } else {
+            setRerunNotice(
+              `Re-ran on cached VideoMetrics (skill hash ${diff.currentSkillHash} unchanged). Edit skills/barbell-squat.json and re-run to see a live status diff.`
+            );
+          }
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setAnalyzeError(
+          err instanceof Error ? err.message : "Unexpected error while running form assessment."
+        );
+      } finally {
+        if (analyzeAbortRef.current === controller) {
+          setIsAnalyzing(false);
+        }
+      }
+    },
+    []
+  );
+
+  // Auto-run /api/analyze once Slice 2 VideoMetrics are computed (or recomputed after 1-click plate seed)
+  useEffect(() => {
+    if (!analysis) return;
+    void runServerAnalysis(analysis.metrics, {
+      isRerun: false,
+      overrideJson: skillOverrideRef.current,
+    });
+  }, [analysis, runServerAnalysis]);
+
+  const handleRerunFromDisk = () => {
+    if (!analysis) return;
+    skillOverrideRef.current = undefined;
+    setSkillOverrideJson(undefined);
+    void runServerAnalysis(analysis.metrics, { isRerun: true });
+  };
+
+  const handleApplySkillOverride = (overrideJson: string) => {
+    if (!analysis) return;
+    skillOverrideRef.current = overrideJson;
+    setSkillOverrideJson(overrideJson);
+    void runServerAnalysis(analysis.metrics, { isRerun: true, overrideJson });
+  };
+
+  const handleClearSkillOverride = () => {
+    if (!analysis) return;
+    skillOverrideRef.current = undefined;
+    setSkillOverrideJson(undefined);
+    void runServerAnalysis(analysis.metrics, { isRerun: true });
+  };
+
+  const handleSeekToTimestamp = (timeSec: number) => {
+    setExternalSeekRequest({ timeSec, nonce: Date.now() });
+    playerSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+
   return (
     <main className="mx-auto max-w-4xl px-4 pt-8 pb-20 sm:px-6">
       <header className="mb-8 space-y-1">
@@ -113,7 +288,8 @@ export default function HomePage() {
           </span>
         </div>
         <p className="text-sm text-zinc-400">
-          Upload a side-view squat clip to track landmarks, barbell path, reps, and biomechanics locally in your browser.
+          Upload a side-view squat clip to track landmarks, barbell path, reps, and document-grounded
+          form feedback locally in your browser.
         </p>
       </header>
 
@@ -126,21 +302,41 @@ export default function HomePage() {
         />
 
         {videoUrl && rawTracking && analysis && (
-          <AnnotatedPlayer
-            videoUrl={videoUrl}
-            fileName={fileName}
-            frames={analysis.frames}
-            width={rawTracking.width}
-            height={rawTracking.height}
-            durationSec={rawTracking.durationSec}
-            fpsEstimate={rawTracking.fpsEstimate}
-            timingMethod={rawTracking.timingMethod}
-            multiPersonFrames={rawTracking.multiPersonFrames}
-            barTracking={analysis.barTracking}
-            metrics={analysis.metrics}
-            onManualPlateSeed={setManualSeed}
-            onResetPlateSeed={() => setManualSeed(undefined)}
-          />
+          <>
+            <div ref={playerSectionRef}>
+              <AnnotatedPlayer
+                videoUrl={videoUrl}
+                fileName={fileName}
+                frames={analysis.frames}
+                width={rawTracking.width}
+                height={rawTracking.height}
+                durationSec={rawTracking.durationSec}
+                fpsEstimate={rawTracking.fpsEstimate}
+                timingMethod={rawTracking.timingMethod}
+                multiPersonFrames={rawTracking.multiPersonFrames}
+                barTracking={analysis.barTracking}
+                metrics={analysis.metrics}
+                analyzeTelemetry={telemetry}
+                externalSeekRequest={externalSeekRequest}
+                onManualPlateSeed={setManualSeed}
+                onResetPlateSeed={() => setManualSeed(undefined)}
+              />
+            </div>
+
+            <ReportPanel
+              report={report}
+              telemetry={telemetry}
+              isAnalyzing={isAnalyzing}
+              error={analyzeError}
+              lastDiff={lastDiff}
+              rerunNotice={rerunNotice}
+              skillOverrideActive={Boolean(skillOverrideJson)}
+              onSeekToTimestamp={handleSeekToTimestamp}
+              onRerunFromDisk={handleRerunFromDisk}
+              onApplySkillOverride={handleApplySkillOverride}
+              onClearSkillOverride={handleClearSkillOverride}
+            />
+          </>
         )}
       </div>
     </main>

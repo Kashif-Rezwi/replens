@@ -14,7 +14,7 @@
 | Phase 0: Initialization & Strict Audit | Drafted `AGENTS.md`, workflow, architecture, spec, and tracking stubs; then audited all 7 docs strictly against the PDF | Caught unverified Phase 0 PDF read, missing `.context/` `.gitignore`, layer-by-layer plan risk, LLM-assigned verdict risk, and citation mislabels; verified every quote and `Ref = PDF - 3` page programmatically via `pdftotext` |
 | Slice 1: Scaffold, Types, Upload & Pose Overlay | Scaffolded Next.js 15/TS/Tailwind, `src/lib/types.ts`, `poseTracker.ts`, `VideoUploader.tsx`, `AnnotatedPlayer.tsx` | Caught & fixed MediaPipe `PoseLandmarker` singleton timestamp/state collision across multiple video uploads, WASM CDN version mismatch (`0.10.22-rc` → `0.10.35`), and detached-video `rVFC` throttling |
 | Slice 2: Barbell Tracker, Biomechanics & Reps | Built `barTracker.ts`, `occlusion.ts`, `repSegmenter.ts`, unit tests, and bar/rep/JSON inspection UI | Verified portrait 9:16 pixel-aspect correction in both angle math and circular plate-occlusion math via dedicated unit tests; guarded `repSegmenter` ascent baseline against raw missing hip frames; verified static-rack rejection & zero shoulder-proxy fallback |
-| Slice 3: Deterministic Evaluator, `/api/analyze` & Report | *Pending* | *Pending* |
+| Slice 3: Deterministic Evaluator, `/api/analyze` & Report | Extracted 14-rule `skills/barbell-squat.json`, built `loadSkill.ts`, `evaluateRules.ts`, `synthesizeFeedback.ts`, `/api/analyze`, `/api/skill`, `ReportPanel.tsx`, and Vitest tests | Verified every Ref pp. 1–35 quote/figure directly from `pdftotext` dump; caught deprecated `gemini-2.5-flash` choice via live model listing and switched to `gemini-3.5-flash-lite`; caught `useEffect` rerun-abort bug in `page.tsx`; verified live E2E timestamp seek and heuristic status flip |
 | Slice 4: Gatekeeper, Quality Gate & Failure States | *Pending* | *Pending* |
 | Slice 5: Evidence, Deliverables & Optional Deploy | *Pending* | *Pending* |
 
@@ -68,6 +68,14 @@
   2. `AnnotatedPlayer.tsx` unconditionally rendered the nearest `FrameData` regardless of time delta, clamping the `7.9 s` standing end frame onto `f#82`'s squatted skeleton.
 - **How it was caught:** Live browser testing by the user on `Back Squat (side view).mp4` and inspecting the exported per-frame JSON (`replens-frames-Back Squat (side view) (2).json`).
 - **Fix applied & verification:** Warmed up both `VIDEO` and `IMAGE` landmarkers on an offscreen canvas before capture, replaced free-running `video.play()` capture with deterministic paused stepped-seek sampling (`15 fps` for `< 15 s`, `12 fps` for `>= 15 s`, reading decoded `video.currentTime` through `durationSec - 0.04 s`), and added a `0.25 s` staleness guard in `AnnotatedPlayer.tsx` that clears markers and displays `"No tracked frame at this timestamp"` rather than drawing stale overlays. Verified live in Chrome: `120` frames (`0.000 s → 7.878 s`, `0.04 s` tail gap), `15.2 fps`, `2 reps` (`1.933 s` & `6.200 s`), `0/120` dropouts, `auto_plate` (`118/120` observed, `2/120` estimated), and `14/14` Vitest + `tsc` + `next build` pass.
+
+### Entry 7 — Deprecated Gemini model selection from memory + `useEffect` rerun-abort race (Slice 3)
+- **Phase / Area:** Slice 3 (`src/lib/eval/synthesizeFeedback.ts`, `src/app/page.tsx`)
+- **What AI produced:**
+  1. Initially planned `gemini-2.5-flash` from training memory without checking current deprecation status.
+  2. Placed `skillOverrideJson` inside the auto-analyze `useEffect` dependency array in `page.tsx` while `handleApplySkillOverride` explicitly called `runServerAnalysis(..., { isRerun: true })`, which would immediately abort the rerun and wipe `RuleEditDiff`.
+- **How it was caught:** Live model check (`ai.models.list()` + Google pricing docs) flagged `gemini-2.5-flash` as deprecated in favor of `gemini-3.5-flash-lite`, and code review of `page.tsx` before testing caught the double-trigger race.
+- **Fix applied & verification:** Switched default model to `gemini-3.5-flash-lite` with published `$0.30/1M in`, `$2.50/1M out` cost tracking, deduplicated `ruleReference` in the synthesis prompt to keep multi-rep token usage compact, and moved `skillOverrideJson` to `skillOverrideRef` for the auto-run effect so explicit reruns preserve before/after diffs. Verified with 20/20 Vitest tests, `tsc`, `next build`, and live Chrome E2E verification (including timestamp seek to `1.933 s` and live `0.45 → 0.36` heuristic status flip).
 
 ## 4. Selected Prompts / Agent Traces (Optional Highlights)
 

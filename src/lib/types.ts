@@ -10,13 +10,13 @@ export interface LandmarkPoint {
   y: number; // normalized [0, 1] in displayed frame space
   visibility: number; // raw MediaPipe visibility [0, 1]
   status: PointStatus; // downgraded to "estimated" if inside tracked plate disc or below threshold
-  reason?: string; // e.g. "occluded_by_plate", "low_visibility", "out_of_frame"
+  reason?: string; // e.g. "occluded_by_plate", "low_visibility", "out_of_frame", "anatomical_scale_collapse"
 }
 
 export interface BarTrackPoint {
   x: number;
   y: number;
-  radiusNorm?: number; // estimated plate disc radius (normalized to frame width) for occlusion masking
+  radiusNorm?: number; // estimated outer plate disc radius (normalized to frame width) for occlusion masking
   confidence: number; // [0, 1]
   status: PointStatus; // never "observed" from a shoulder proxy
   source: "auto_plate" | "manual_seed_plate" | "unavailable";
@@ -24,7 +24,7 @@ export interface BarTrackPoint {
 
 export interface FrameData {
   frameIndex: number;
-  mediaTimeSec: number; // actual decoded timestamp from requestVideoFrameCallback
+  mediaTimeSec: number; // actual decoded timestamp from stepped-seek / requestVideoFrameCallback
   facing: "left" | "right" | "unknown";
   landmarks: {
     shoulder: LandmarkPoint;
@@ -59,7 +59,7 @@ export interface RepMetrics {
   endTimeSec: number;
   // Deterministic measurements (null if required landmarks were missing/occluded)
   depthDeltaNorm: number | null; // unit: × median thigh length; sign: + = hip below knee (below parallel), - = hip above knee, 0 = level
-  depthBorderline: boolean; // true when |depthDeltaNorm| <= engineering heuristic band near parallel
+  depthBorderline: boolean; // true when |depthDeltaNorm| <= engineering heuristic band near parallel or bottom scale-collapsed
   backAngleStartDeg: number | null; // unit: degrees [0, 90] vs horizontal floor at rep start (90 = vertical, 0 = horizontal; Ref p. 9 Fig 2-5)
   backAngleBottomDeg: number | null; // unit: degrees [0, 90] vs horizontal floor at bottom (Ref p. 9 Fig 2-5)
   backAngleAscentDeg: number | null; // unit: degrees [0, 90] vs horizontal floor at ~30% ascent recovery
@@ -98,45 +98,91 @@ export interface GatekeeperResult {
   reasons: string[];
 }
 
+export type NumericRepMetricField =
+  | "depthDeltaNorm"
+  | "backAngleStartDeg"
+  | "backAngleBottomDeg"
+  | "backAngleAscentDeg"
+  | "hipAngleBottomDeg"
+  | "kneeAngleBottomDeg"
+  | "backAngleAscentDeltaDeg"
+  | "bottomDwellSec"
+  | "barVerticalDisplacementNorm"
+  | "barHorizontalDriftFootRatio"
+  | "barMidfootOffsetFootRatio"
+  | "kneeForwardOfToeFootRatio"
+  | "heelLiftNorm"
+  | "headTiltDeg";
+
+export interface SkillCitation {
+  refPage: number; // 1..35 (Combined PDF page - 3)
+  section: string; // exact named heading from Ref pp. 1-35
+  figure?: string; // e.g. "Figure 2-1"
+}
+
 export interface EngineeringHeuristic {
-  id: string;
-  metricField: keyof RepMetrics;
-  operator: "gt" | "gte" | "lt" | "lte" | "between";
+  key: string;
+  metricField: NumericRepMetricField;
+  operator: "gt" | "gte" | "lt" | "lte" | "between" | "abs_lte";
   value: number | [number, number];
   unit: string;
   label: "engineering_heuristic"; // mandatory explicit label; never presented as a PDF rule
   rationale: string;
-  borderlineMargin?: number; // within margin -> cannot_assess
+  borderlineMargin?: number; // optional extra margin -> cannot_assess
+}
+
+export interface RuleEvaluationSpec {
+  scope: "per_rep" | "video";
+  requiredLandmarks: Array<keyof FrameData["landmarks"]>;
+  requiresBarTrack?: boolean;
+  requiresFeetVisible?: boolean;
+  rejectBorderlineDepth?: boolean;
+  alwaysIncludeCaveat?: string;
+  engineeringHeuristics: EngineeringHeuristic[]; // empty => cannot_assess
 }
 
 export interface SkillRule {
   id: string;
   name: string;
-  citations: string[]; // exact Ref p. 1-35, "<Heading>"[, Figure 2-X]
+  category: string;
+  citations: SkillCitation[];
   pdfStandard: string; // verbatim or tightly faithful statement from Ref PDF
   sideView: "assessable" | "conditional" | "not_assessable";
   conditions: string[]; // required when sideView === "conditional"
   sideViewReason: string;
-  engineeringHeuristics: EngineeringHeuristic[]; // empty => cannot_assess
+  evaluationSpec: RuleEvaluationSpec;
   coachingGuidance: string; // strictly grounded in PDF text
 }
 
-export interface ExerciseSkill {
-  exerciseId: "barbell-squat";
+export interface ExcludedNonFormItem {
+  item: string;
+  refPages: number[];
+  reason: string;
+}
+
+export interface SkillDocument {
+  skillId: string;
+  exercise: string;
   version: string;
   sourceDocument: string;
-  citationRule: string; // Ref page = Combined PDF page - 3
+  pageMappingNote: string;
+  excludedNonFormItems: ExcludedNonFormItem[];
   rules: SkillRule[];
 }
+
+export type ExerciseSkill = SkillDocument;
 
 export type FindingStatus = "meets_standard" | "does_not_meet_standard" | "cannot_assess";
 
 export interface Finding {
-  repNumber: number; // 0 for video-level rules, 1..N for per-rep rules
+  repNumber: number; // 0 for video-level / non-assessable rules, 1..N for per-rep rules
   ruleId: string;
   ruleName: string;
-  citations: string[];
-  status: FindingStatus; // computed deterministically by evaluator.ts
+  category: string;
+  sideView: SkillRule["sideView"];
+  citations: string[]; // formatted "Ref p. X · Section[ · Figure 2-Y]"
+  pdfStandard: string;
+  status: FindingStatus; // computed deterministically by evaluateRules.ts
   timestampSec: number | null;
   frameIndex: number | null;
   observedMeasurement: string | null; // human-readable observed value + units, or null
@@ -149,11 +195,36 @@ export interface Finding {
 
 export interface AssessmentReport {
   exerciseId: string;
-  skillHash: string; // SHA-256 of loaded skill JSON for auditability & live-edit diffs
+  skillHash: string; // SHA-256 prefix of loaded skill JSON for auditability & live-edit diffs
   overallSummary: string;
+  keyTakeaways: string[];
   repCount: number;
   disclosures: string[]; // e.g., local processing, manual bar seed, engineering heuristics used
   findings: Finding[];
+}
+
+export interface AnalyzeTelemetry {
+  skillVersionHash: string;
+  skillSource: "disk" | "session_override";
+  modelUsed: string;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  estimatedCostUsd: number | null;
+  latencyMs: number;
+  rawPromptPreview: string;
+  rawModelOutput: string;
+}
+
+export interface AnalyzeApiResponse {
+  report: AssessmentReport;
+  telemetry: AnalyzeTelemetry;
+  skill: {
+    skillId: string;
+    exercise: string;
+    version: string;
+    skillVersionHash: string;
+    rulesCount: number;
+  };
 }
 
 export interface RuleEditDiff {
@@ -162,6 +233,7 @@ export interface RuleEditDiff {
   changedFindings: Array<{
     repNumber: number;
     ruleId: string;
+    ruleName: string;
     beforeStatus: FindingStatus;
     afterStatus: FindingStatus;
     beforeExplanation: string;

@@ -20,7 +20,7 @@
 | Frame Timing | Deterministic paused stepped-seek capture (`video.currentTime` after `seeked`) + `requestVideoFrameCallback` playback overlay sync (with `> 0.25 s` staleness guard) | Prevents heavy-model inference lag from racing playback to `ended` and truncating clips, while keeping playback overlays frame-synced on portrait 9:16 / VFR mobile videos | Free-running `video.play()` capture, fixed-interval `setInterval` |
 | Barbell Tracking | Single-pass grayscale thumbnails (~200 px wide) + inner-core frozen-seed ZNCC (`<= 0.50 × outerRadius`) + separate outer-disc radius + `corr(barY, hipY) >= 0.5` validation (1-click seed fallback; never shoulder proxy) | Inner-core patch stays inside black plate (immune to shifting rings/lights); frozen template avoids drift; full outer radius drives honest shoulder/head occlusion | Browser YOLO/ONNX, EMA-drifting full-plate template, shoulder-midpoint proxy |
 | Rule Status Evaluation | Deterministic TypeScript (`evaluator.ts`) | Eliminates LLM run-to-run status drift and makes live rule-edit diffs repeatable | LLM-assigned pass/fail verdicts |
-| Gatekeeper (`/api/detect`) & Coaching Prose (`/api/analyze`) | *TBD — confirm LLM provider SDK before Slice 1* | Fast multimodal frame check + `temperature: 0` structured JSON prose | Gemini 2.5 Flash, OpenAI GPT-4.1-mini / GPT-4o-mini |
+| Gatekeeper (`/api/detect`) & Coaching Prose (`/api/analyze`) | Google Gemini `gemini-3.5-flash-lite` via `@google/genai` (`temperature: 0`, native structured JSON schema, server-only `GEMINI_API_KEY`) | Active, non-deprecated fast JSON-capable Flash successor to `gemini-2.5-flash`; `$0.30 / 1M` input & `$2.50 / 1M` output keeps per-video cost under `$0.01` | Deprecated `gemini-2.5-flash`, `gemini-3.8-flash` (higher cost), OpenAI `gpt-4.1-mini` |
 | Hosting | Local launch guaranteed; Vercel optional in Slice 5 | Local launch allows instant on-disk live rule editing during walkthrough | Mandatory cloud deploy |
 
 ## 3. Actual Time Spent
@@ -30,17 +30,17 @@
 | Phase 0: Repo init, PDF verification & strict audit | — | ~35 min | Initialized workflow/architecture/spec/stubs; caught unverified PDF read during strict audit; verified all quotes & Ref pp. 1–35 via `pdftotext`; moved PDF to gitignored `.context/` and purged from git history |
 | Slice 1: Scaffold, types, upload & synced pose overlay | ~60 min | ~30 min | Next.js 15 + TS + Tailwind 4 + `@mediapipe/tasks-vision@0.10.35`; `src/lib/types.ts`, `poseTracker.ts` (`rVFC` + fallback), `VideoUploader.tsx`, `AnnotatedPlayer.tsx`; fixed live-test `useEffect` abort + metadata race + playback sync cleanup; `tsc` & `next build` pass |
 | Slice 2: Barbell tracker (45m cap), biomechanics & reps | ~75 min | ~75 min | Verified live in Chrome on `Back Squat (side view).mp4`: deterministic stepped-seek capture + dual shader warm-up (`120` frames, `0.000 s → 7.878 s`, `15.2 fps`, `0` dropouts), `auto_plate` (`118/120` observed, `2/120` estimated, `rNorm=0.1458`), `100%` shoulder occlusion, `2 reps`, anatomical scale-collapse honesty + stationary-foot anchor, `0.25 s` stale-frame overlay guard, 14/14 Vitest pass |
-| Slice 3: Deterministic evaluator, `/api/analyze`, report & live-edit diff | ~60 min | *Pending* | Real-video + live rule-edit gate |
+| Slice 3: Deterministic evaluator, `/api/analyze`, report & live-edit diff | ~60 min | ~30 min | Extracted 14 PDF-verified rules into `skills/barbell-squat.json` (Ref pp. 1–35 via `pdftotext`), built `loadSkill.ts` (fresh disk read + SHA-256 hash + override), `evaluateRules.ts`, `synthesizeFeedback.ts` (`@google/genai` `gemini-3.5-flash-lite`, `temp=0`), `/api/analyze`, `/api/skill`, `ReportPanel.tsx` (clickable timestamp seek, live-edit diff banner, Session Rule Override, Technical Details LLM telemetry), 6 new Vitest tests (20/20 total pass), verified live E2E on `Back Squat (side view).mp4` |
 | Slice 4: `/api/detect`, pose quality gate & failure states | ~50 min | *Pending* | Real-video gate on difficult/unsuitable clip |
 | Slice 5: Evidence capture, deliverables & optional deploy | ~45 min | *Pending* | Final checks & docs |
-| **Total** | **~4–6 hours** | **~140 min logged** | *Update continuously as slices complete* |
+| **Total** | **~4–6 hours** | **~170 min logged** | *Update continuously as slices complete* |
 
 ## 4. Approximate Build & Per-Video Costs
 
 - **Build-time AI / tooling cost:** *Record actual approximate spend during development.*
-- **Per-video runtime API cost:** *Unverified rough estimate: ~$0.002–$0.01/video (measure exact input/output tokens during Slice 5 testing).*
-  - `/api/detect` (3–5 sampled JPEG frames, estimated `<500 KB` payload — measure in Slice 5): *Pending measurement*
-  - `/api/analyze` (skill JSON + compact `VideoMetrics` JSON, estimated `<100 KB` payload — measure in Slice 5): *Pending measurement*
+- **Per-video runtime API cost:** Measured in Slice 3 on 2-rep common sample (`Back Squat (side view).mp4`, `gemini-3.5-flash-lite` at `$0.30/1M in`, `$2.50/1M out`): **~$0.008–$0.010 / video** for `/api/analyze` (pre-dedup measurement: `11,284` in / `2,568` out = `$0.00981`, `7.5 s`; deduplicated `ruleReference` payload reduces multi-rep input tokens further).
+  - `/api/detect` (3–5 sampled JPEG frames, Slice 4): *Pending Slice 4 measurement*
+  - `/api/analyze` (skill JSON + compact `VideoMetrics` JSON): measured `~$0.008–$0.010` per 2-rep video
   - Video processing / pose tracking compute: **$0.00** (runs client-side in user's browser)
 
 ## 5. Disclosures (Manual Steps & Mocked Components)

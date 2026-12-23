@@ -1,7 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { FrameData, LandmarkPoint, PointStatus, RepMetrics, VideoMetrics } from "@/lib/types";
+import type {
+  AnalyzeTelemetry,
+  FrameData,
+  LandmarkPoint,
+  PointStatus,
+  RepMetrics,
+  VideoMetrics,
+} from "@/lib/types";
 import type { BarTrackingResult, ManualPlateSeed } from "@/lib/vision/barTracker";
 import { computeBackAngleDeg } from "@/lib/vision/repSegmenter";
 
@@ -17,6 +24,8 @@ interface AnnotatedPlayerProps {
   multiPersonFrames: number;
   barTracking: BarTrackingResult;
   metrics: VideoMetrics;
+  analyzeTelemetry?: AnalyzeTelemetry | null;
+  externalSeekRequest?: { timeSec: number; nonce: number } | null;
   onManualPlateSeed: (seed: ManualPlateSeed) => void;
   onResetPlateSeed: () => void;
 }
@@ -136,6 +145,8 @@ export function AnnotatedPlayer({
   multiPersonFrames,
   barTracking,
   metrics,
+  analyzeTelemetry,
+  externalSeekRequest,
   onManualPlateSeed,
   onResetPlateSeed,
 }: AnnotatedPlayerProps) {
@@ -558,6 +569,17 @@ export function AnnotatedPlayer({
     };
   }, [frames, barTracking, metrics, width, height, durationSec, fpsEstimate, onManualPlateSeed]);
 
+  // Honor external seek requests from clickable ReportPanel finding timestamps
+  useEffect(() => {
+    if (!externalSeekRequest) return;
+    const video = videoRef.current;
+    if (!video) return;
+    video.pause();
+    const clamped = Math.max(0, Math.min(durationSec, externalSeekRequest.timeSec));
+    video.currentTime = clamped;
+    drawFrameAt(clamped);
+  }, [externalSeekRequest, durationSec, drawFrameAt]);
+
   const isPortrait = height > width;
   const seedFrameDisplay = (barTracking.seedFrameIndex ?? 0) + 1;
 
@@ -922,6 +944,49 @@ export function AnnotatedPlayer({
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {analyzeTelemetry && (
+              <div className="space-y-2 rounded border border-zinc-800 bg-zinc-950/60 p-2.5 font-mono text-[11px] text-zinc-400">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-zinc-200">
+                  <span>
+                    Skill hash: <span className="text-sky-300">{analyzeTelemetry.skillVersionHash}</span>{" "}
+                    ({analyzeTelemetry.skillSource})
+                  </span>
+                  <span>
+                    Model: <span className="text-emerald-300">{analyzeTelemetry.modelUsed}</span>
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-zinc-400">
+                  <span>
+                    Tokens: {analyzeTelemetry.inputTokens ?? "—"} in /{" "}
+                    {analyzeTelemetry.outputTokens ?? "—"} out
+                  </span>
+                  <span>
+                    Est. cost:{" "}
+                    {analyzeTelemetry.estimatedCostUsd !== null
+                      ? `$${analyzeTelemetry.estimatedCostUsd.toFixed(5)}`
+                      : "—"}
+                  </span>
+                  <span>Latency: {analyzeTelemetry.latencyMs} ms</span>
+                </div>
+                <details className="rounded border border-zinc-800/80 bg-zinc-950/80 p-2">
+                  <summary className="cursor-pointer text-zinc-300">
+                    Raw LLM Input Prompt Preview
+                  </summary>
+                  <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
+                    {analyzeTelemetry.rawPromptPreview}
+                  </pre>
+                </details>
+                <details className="rounded border border-zinc-800/80 bg-zinc-950/80 p-2">
+                  <summary className="cursor-pointer text-zinc-300">
+                    Raw LLM Structured JSON Output
+                  </summary>
+                  <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
+                    {analyzeTelemetry.rawModelOutput}
+                  </pre>
+                </details>
               </div>
             )}
 
