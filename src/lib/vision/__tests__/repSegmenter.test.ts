@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { BarTrackPoint, FrameData, LandmarkPoint } from "@/lib/types";
-import { smoothBarTrack } from "@/lib/vision/barTracker";
+import {
+  computeBarHipCorrelation,
+  isAutoBarTrackInvalid,
+  smoothBarTrack,
+} from "@/lib/vision/barTracker";
 import {
   computeBackAngleDeg,
   computeInteriorAngleDeg,
   computeVideoMetrics,
+  flagAnatomicalScaleCollapse,
 } from "@/lib/vision/repSegmenter";
 
 function pt(
@@ -99,7 +104,11 @@ function generateSquatSequence(options: {
     const backDeg = 85 - 40 * phaseProgress;
     const backRad = (backDeg * Math.PI) / 180;
     const torsoLen = 260;
-    const hipX = 460 - 70 * phaseProgress;
+    const kneeX = 500 + 60 * phaseProgress;
+    // Keep femur anatomically rigid (~thighLen) during clean synthetic squats
+    const dyThigh = kneeY - noisyHipY;
+    const dxThigh = Math.sqrt(Math.max(0, thighLen * thighLen - dyThigh * dyThigh));
+    const hipX = kneeX - Math.max(40, dxThigh * (0.95 - 0.05 * phaseProgress));
     const shoulderX = hipX + Math.cos(backRad) * torsoLen;
     const shoulderY = noisyHipY - Math.sin(backRad) * torsoLen;
 
@@ -151,7 +160,7 @@ function generateSquatSequence(options: {
           options.estimatedShoulder ? "occluded_by_plate" : undefined
         ),
         hip: pt(hipX / width, noisyHipY / height),
-        knee: pt((500 + 60 * phaseProgress) / width, kneeY / height, kneeStatus),
+        knee: pt(kneeX / width, kneeY / height, kneeStatus),
         ankle: pt(485 / width, ankleY / height),
         heel: pt(heelX / width, heelY / height),
         footIndex: pt(toeX / width, (880 + repTiltShift) / height),
@@ -256,8 +265,7 @@ describe("computeVideoMetrics (rep segmentation, depth honesty, bar metrics)", (
     expect(metrics.quality.passesQualityGate).toBe(true);
   });
 
-  it("detects both reps even across a 4-frame pose dropout gap near Rep 1 and flags low_fps below 15 fps", () => {
-    // At 15 fps, frames 22..25 (4 frames = 0.27s <= 0.4s bridge limit) drop out near Rep 1 bottom (frame 24)
+  it("detects both reps even across a 4-frame pose dropout gap near Rep 1 and flags low_fps below 12 fps", () => {
     const { frames, bars } = generateSquatSequence({
       repBottomDepthOffsets: [35, 45],
       fps: 15,
@@ -265,18 +273,102 @@ describe("computeVideoMetrics (rep segmentation, depth honesty, bar metrics)", (
       includeBar: false,
     });
 
-    const metrics = computeVideoMetrics({
-      videoId: "test-dropout",
+    const mLow = computeVideoMetrics({
+      videoId: "test-dropout-low",
       frames,
       barTrack: bars,
       durationSec: frames.length / 15,
       width: 1000,
       height: 1000,
-      fpsEstimate: 12, // < 15 fps -> should emit low_fps warning
+      fpsEstimate: 10.5, // < 12 fps -> low_fps warning
+    });
+    expect(mLow.reps).toHaveLength(2);
+    expect(mLow.quality.framingIssues.some((issue) => issue.startsWith("low_fps:"))).toBe(true);
+
+    // 14.7 fps (normal half-rate 30fps) should NOT trigger a false low_fps warning
+    const mNormal = computeVideoMetrics({
+      videoId: "test-dropout-normal",
+      frames,
+      barTrack: bars,
+      durationSec: frames.length / 15,
+      width: 1000,
+      height: 1000,
+      fpsEstimate: 14.7,
+    });
+    expect(mNormal.quality.framingIssues.some((issue) => issue.startsWith("low_fps:"))).toBe(false);
+  });
+
+  it("detects bottom-frame anatomical scale collapse, downgrades landmarks, flags depthBorderline, anchors foot, and omits heelLiftNorm", () => {
+    const { frames, bars } = generateSquatSequence({
+      repBottomDepthOffsets: [40],
+      includeBar: true,
     });
 
-    expect(metrics.reps).toHaveLength(2);
-    expect(metrics.quality.framingIssues.some((issue) => issue.startsWith("low_fps:"))).toBe(true);
+    // Simulate BlazePose bottom scale collapse across the bottom frames (23..25):
+    // shrink torso >35% and shrink foot >40% while keeping hip deepest so Rep 1 bottom hits the collapsed frame
+    for (const idx of [23, 24, 25]) {
+      const bf = frames[idx];
+      bf.landmarks.shoulder = pt(bf.landmarks.hip.x + 0.05, bf.landmarks.hip.y - 0.13, "observed");
+      bf.landmarks.heel = pt(0.45, 0.83, "observed");
+      bf.landmarks.footIndex = pt(0.51, 0.83, "observed");
+    }
+
+    const flagged = flagAnatomicalScaleCollapse(frames, 1000, 1000);
+    expect(flagged[24].landmarks.hip.status).toBe("estimated");
+    expect(flagged[24].landmarks.hip.reason).toBe("anatomical_scale_collapse");
+    expect(flagged[24].landmarks.heel.status).toBe("estimated");
+
+    const metrics = computeVideoMetrics({
+      videoId: "test-collapse",
+      frames: flagged,
+      barTrack: bars,
+      durationSec: frames.length / 15,
+      width: 1000,
+      height: 1000,
+      fpsEstimate: 15,
+    });
+
+    expect(metrics.reps).toHaveLength(1);
+    const rep = metrics.reps[0];
+    expect(rep.depthBorderline).toBe(true);
+    expect(rep.heelLiftNorm).toBeNull();
+    expect(rep.bottomLandmarkStatuses.hip).toBe("estimated");
+    expect(rep.uncertainties.some((u) => u.toLowerCase().includes("scale collapse"))).toBe(true);
+    expect(rep.uncertainties.some((u) => u.toLowerCase().includes("anchored midfoot"))).toBe(true);
+  });
+
+  it("rejects auto bar tracks uncorrelated with vertical hip motion (e.g. stationary rack post)", () => {
+    const { frames } = generateSquatSequence({
+      repBottomDepthOffsets: [45, 45],
+      includeBar: false,
+    });
+
+    // Background rack post drifting erratically / uncorrelated with squat depth
+    const bogusRackTrack: BarTrackPoint[] = frames.map((f, i) => ({
+      x: 0.46,
+      y: 0.52 + (i % 7 === 0 ? 0.04 : -0.02),
+      radiusNorm: 0.14,
+      confidence: 0.78,
+      status: "observed",
+      source: "auto_plate",
+    }));
+
+    const corr = computeBarHipCorrelation(frames, bogusRackTrack);
+    expect(corr).not.toBeNull();
+    expect(corr!).toBeLessThan(0.5);
+    expect(isAutoBarTrackInvalid(frames, bogusRackTrack)).toBe(true);
+
+    // Properly correlated bar track moving vertically with hip should pass
+    const goodTrack: BarTrackPoint[] = frames.map((f) => ({
+      x: 0.5,
+      y: Math.max(0.1, f.landmarks.hip.y - 0.18),
+      radiusNorm: 0.15,
+      confidence: 0.85,
+      status: "observed",
+      source: "auto_plate",
+    }));
+    expect(computeBarHipCorrelation(frames, goodTrack)!).toBeGreaterThan(0.9);
+    expect(isAutoBarTrackInvalid(frames, goodTrack)).toBe(false);
   });
 
   it("anchors heelLiftNorm per rep so camera shift between reps does not cause false heel lift", () => {

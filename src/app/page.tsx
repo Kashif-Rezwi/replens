@@ -10,7 +10,7 @@ import {
   type PoseTrackingProgress,
   type PoseTrackingResult,
 } from "@/lib/vision/poseTracker";
-import { computeVideoMetrics } from "@/lib/vision/repSegmenter";
+import { computeVideoMetrics, flagAnatomicalScaleCollapse } from "@/lib/vision/repSegmenter";
 
 export default function HomePage() {
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -81,7 +81,12 @@ export default function HomePage() {
       manualSeed
     );
     const aspectRatio = rawTracking.width / Math.max(1, rawTracking.height);
-    const frames = applyPlateOcclusion(rawTracking.frames, barTracking.points, aspectRatio);
+    const occludedFrames = applyPlateOcclusion(rawTracking.frames, barTracking.points, aspectRatio);
+    const frames = flagAnatomicalScaleCollapse(
+      occludedFrames,
+      rawTracking.width,
+      rawTracking.height
+    );
     const metrics = computeVideoMetrics({
       videoId,
       frames,

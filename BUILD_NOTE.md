@@ -16,9 +16,9 @@
 
 | Component | Choice | Rationale | Alternatives Considered |
 |---|---|---|---|
-| Pose Tracking | MediaPipe Pose Landmarker (browser WASM) | Keeps raw video on-device; zero server GPU cost or upload latency | MoveNet, server-side RTMPose/MMPose |
-| Frame Timing | `requestVideoFrameCallback` (+ `currentTime` fallback) | Prevents overlay drift on portrait 9:16 / VFR mobile videos | Fixed-interval `setInterval` / seek-target timestamps |
-| Barbell Tracking | Single-pass grayscale thumbnails + radial-edge circular disc detector + ZNCC template tracker (1-click plate seed fallback; never shoulder proxy) | Runs in <30 ms on re-seed without re-decoding video; static-background rejection catches rack false locks; honest `unavailable` fallback avoids fake precision | Browser YOLO/ONNX, shoulder-midpoint proxy |
+| Pose Tracking | MediaPipe Pose Landmarker Heavy (browser WASM + WebGL warm-up + `IMAGE`-mode dropout retry + video-wide side lock) | Keeps raw video on-device; handles heavy bumper-plate head/shoulder occlusion with 0 dropouts on test clip | Lite/Full BlazePose, MoveNet, server-side RTMPose |
+| Frame Timing | Deterministic paused stepped-seek capture (`video.currentTime` after `seeked`) + `requestVideoFrameCallback` playback overlay sync (with `> 0.25 s` staleness guard) | Prevents heavy-model inference lag from racing playback to `ended` and truncating clips, while keeping playback overlays frame-synced on portrait 9:16 / VFR mobile videos | Free-running `video.play()` capture, fixed-interval `setInterval` |
+| Barbell Tracking | Single-pass grayscale thumbnails (~200 px wide) + inner-core frozen-seed ZNCC (`<= 0.50 × outerRadius`) + separate outer-disc radius + `corr(barY, hipY) >= 0.5` validation (1-click seed fallback; never shoulder proxy) | Inner-core patch stays inside black plate (immune to shifting rings/lights); frozen template avoids drift; full outer radius drives honest shoulder/head occlusion | Browser YOLO/ONNX, EMA-drifting full-plate template, shoulder-midpoint proxy |
 | Rule Status Evaluation | Deterministic TypeScript (`evaluator.ts`) | Eliminates LLM run-to-run status drift and makes live rule-edit diffs repeatable | LLM-assigned pass/fail verdicts |
 | Gatekeeper (`/api/detect`) & Coaching Prose (`/api/analyze`) | *TBD — confirm LLM provider SDK before Slice 1* | Fast multimodal frame check + `temperature: 0` structured JSON prose | Gemini 2.5 Flash, OpenAI GPT-4.1-mini / GPT-4o-mini |
 | Hosting | Local launch guaranteed; Vercel optional in Slice 5 | Local launch allows instant on-disk live rule editing during walkthrough | Mandatory cloud deploy |
@@ -29,11 +29,11 @@
 |---|---|---|---|
 | Phase 0: Repo init, PDF verification & strict audit | — | ~35 min | Initialized workflow/architecture/spec/stubs; caught unverified PDF read during strict audit; verified all quotes & Ref pp. 1–35 via `pdftotext`; moved PDF to gitignored `.context/` and purged from git history |
 | Slice 1: Scaffold, types, upload & synced pose overlay | ~60 min | ~30 min | Next.js 15 + TS + Tailwind 4 + `@mediapipe/tasks-vision@0.10.35`; `src/lib/types.ts`, `poseTracker.ts` (`rVFC` + fallback), `VideoUploader.tsx`, `AnnotatedPlayer.tsx`; fixed live-test `useEffect` abort + metadata race + playback sync cleanup; `tsc` & `next build` pass |
-| Slice 2: Barbell tracker (45m cap), biomechanics & reps | ~75 min | ~45 min | Built `barTracker.ts` (circular-masked ZNCC + jump prior + 3-frame median), `occlusion.ts`, `repSegmenter.ts` (time-aware smoothing, 0.4s gap bridge, per-rep heel baseline, strict `headTiltDeg`, `low_fps`), Vitest suite (11/11 pass), unobstructed custom controls + HUD + unified technical drawer; fixed 30fps aliasing (`9.9 -> 15-20 fps`) |
+| Slice 2: Barbell tracker (45m cap), biomechanics & reps | ~75 min | ~75 min | Verified live in Chrome on `Back Squat (side view).mp4`: deterministic stepped-seek capture + dual shader warm-up (`120` frames, `0.000 s → 7.878 s`, `15.2 fps`, `0` dropouts), `auto_plate` (`118/120` observed, `2/120` estimated, `rNorm=0.1458`), `100%` shoulder occlusion, `2 reps`, anatomical scale-collapse honesty + stationary-foot anchor, `0.25 s` stale-frame overlay guard, 14/14 Vitest pass |
 | Slice 3: Deterministic evaluator, `/api/analyze`, report & live-edit diff | ~60 min | *Pending* | Real-video + live rule-edit gate |
 | Slice 4: `/api/detect`, pose quality gate & failure states | ~50 min | *Pending* | Real-video gate on difficult/unsuitable clip |
 | Slice 5: Evidence capture, deliverables & optional deploy | ~45 min | *Pending* | Final checks & docs |
-| **Total** | **~4–6 hours** | **~110 min logged** | *Update continuously as slices complete* |
+| **Total** | **~4–6 hours** | **~140 min logged** | *Update continuously as slices complete* |
 
 ## 4. Approximate Build & Per-Video Costs
 

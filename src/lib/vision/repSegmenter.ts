@@ -27,7 +27,10 @@ const MIN_BAR_REP_COVERAGE = 0.6; // engineering heuristic: min non-missing bar 
 const BAR_PREFER_OBSERVED_FRACTION = 0.6; // engineering heuristic: prefer observed-only bar points for drift when >=60% observed
 const MIN_QUALITY_OBSERVED_CORE = 0.5; // engineering heuristic: min observed hip/knee/ankle coverage for quality gate
 const MULTI_PERSON_WARNING_FRACTION = 0.1; // engineering heuristic: >10% multi-person frames flags quality warning
-const LOW_FPS_WARNING_THRESHOLD = 15; // engineering heuristic: flag low effective sampling rate
+const LOW_FPS_WARNING_THRESHOLD = 12; // engineering heuristic: avoid false warnings on normal half-rate 30fps (~14.8 fps) clips
+const SCALE_COLLAPSE_DEVIATION = 0.2; // engineering heuristic: >20% torso/foot deviation from standing median indicates BlazePose collapse
+const THIGH_COLLAPSE_DEVIATION = 0.25; // engineering heuristic: >25% thigh deviation (allows ~15% natural 30-deg knees-out 2D foreshortening)
+const STANDING_HIP_QUANTILE = 0.35; // engineering heuristic: top 35% highest-hip frames represent standing anatomical baseline
 
 const CORE_LANDMARKS: Array<keyof FrameData["landmarks"]> = [
   "shoulder",
@@ -51,8 +54,28 @@ export interface ComputeVideoMetricsInput {
   manualStepsUsed?: string[];
 }
 
+interface StandingAnatomicalBaselines {
+  torsoPx: number | null;
+  thighPx: number | null;
+  footPx: number | null;
+  midfootPxX: number | null;
+  toePxX: number | null;
+}
+
 function toPx(pt: LandmarkPoint, width: number, height: number): { x: number; y: number } {
   return { x: pt.x * width, y: pt.y * height };
+}
+
+function segLenPx(
+  a: LandmarkPoint,
+  b: LandmarkPoint,
+  width: number,
+  height: number
+): number | null {
+  if (a.status === "missing" || b.status === "missing") return null;
+  const pa = toPx(a, width, height);
+  const pb = toPx(b, width, height);
+  return Math.hypot(pa.x - pb.x, pa.y - pb.y);
 }
 
 function round(val: number, decimals = 2): number {
@@ -74,6 +97,136 @@ function medianFilter1D(values: number[]): number[] {
   return values.map((v, i) =>
     i === 0 || i === values.length - 1 ? v : median3(values[i - 1], v, values[i + 1])
   );
+}
+
+function median(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+}
+
+function percentile(values: number[], p: number): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.max(0, Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p)));
+  return sorted[idx];
+}
+
+/** Computes standing-frame rigid-segment & stationary-foot baselines (least affected by bottom occlusion) */
+function computeStandingBaselines(
+  frames: FrameData[],
+  width: number,
+  height: number
+): StandingAnatomicalBaselines {
+  const validHipFrames = frames.filter((f) => f.landmarks.hip.status !== "missing");
+  const sortedByHipY = [...validHipFrames].sort((a, b) => a.landmarks.hip.y - b.landmarks.hip.y);
+  const standingFrames =
+    sortedByHipY.length > 0
+      ? sortedByHipY.slice(0, Math.max(3, Math.ceil(sortedByHipY.length * STANDING_HIP_QUANTILE)))
+      : frames;
+
+  const collect = (subset: FrameData[]) => {
+    const torsos: number[] = [];
+    const thighs: number[] = [];
+    const feet: number[] = [];
+    const midfeetX: number[] = [];
+    const toesX: number[] = [];
+
+    for (const f of subset) {
+      const t = segLenPx(f.landmarks.shoulder, f.landmarks.hip, width, height);
+      if (t !== null && t > 4) torsos.push(t);
+      const th = segLenPx(f.landmarks.hip, f.landmarks.knee, width, height);
+      if (th !== null && th > 4) thighs.push(th);
+      const ft = segLenPx(f.landmarks.heel, f.landmarks.footIndex, width, height);
+      if (ft !== null && ft > 4) {
+        feet.push(ft);
+        const hlX = f.landmarks.heel.x * width;
+        const tiX = f.landmarks.footIndex.x * width;
+        midfeetX.push((hlX + tiX) * 0.5);
+        toesX.push(tiX);
+      }
+    }
+    return {
+      torsoPx: median(torsos),
+      thighPx: median(thighs),
+      footPx: median(feet),
+      midfootPxX: median(midfeetX),
+      toePxX: median(toesX),
+    };
+  };
+
+  const standing = collect(standingFrames);
+  const all = collect(frames);
+
+  return {
+    torsoPx: standing.torsoPx ?? all.torsoPx,
+    thighPx: standing.thighPx ?? all.thighPx,
+    footPx: standing.footPx ?? all.footPx,
+    midfootPxX: standing.midfootPxX ?? all.midfootPxX,
+    toePxX: standing.toePxX ?? all.toePxX,
+  };
+}
+
+function downgradeCollapse(pt: LandmarkPoint): LandmarkPoint {
+  if (pt.status !== "observed") return pt;
+  return {
+    ...pt,
+    status: "estimated",
+    reason: "anatomical_scale_collapse",
+  };
+}
+
+/**
+ * Pure helper that detects per-frame BlazePose anatomical scale collapse (>20% deviation in
+ * torso, thigh, or foot length vs. standing median) and downgrades affected observed landmarks
+ * to "estimated" (reason: "anatomical_scale_collapse") so both the overlay and VideoMetrics
+ * reflect honest tracking certainty.
+ */
+export function flagAnatomicalScaleCollapse(
+  frames: FrameData[],
+  width: number,
+  height: number
+): FrameData[] {
+  if (frames.length < 5) return frames;
+  const base = computeStandingBaselines(frames, width, height);
+
+  return frames.map((frame) => {
+    const lm = frame.landmarks;
+    const torso = segLenPx(lm.shoulder, lm.hip, width, height);
+    const thigh = segLenPx(lm.hip, lm.knee, width, height);
+    const foot = segLenPx(lm.heel, lm.footIndex, width, height);
+
+    const torsoBad =
+      torso !== null &&
+      base.torsoPx !== null &&
+      Math.abs(torso - base.torsoPx) / base.torsoPx > SCALE_COLLAPSE_DEVIATION;
+    const thighBad =
+      thigh !== null &&
+      base.thighPx !== null &&
+      Math.abs(thigh - base.thighPx) / base.thighPx > THIGH_COLLAPSE_DEVIATION;
+    const footBad =
+      foot !== null &&
+      base.footPx !== null &&
+      Math.abs(foot - base.footPx) / base.footPx > SCALE_COLLAPSE_DEVIATION;
+
+    if (!torsoBad && !thighBad && !footBad) return frame;
+
+    const next = { ...lm };
+    if (torsoBad) {
+      next.shoulder = downgradeCollapse(next.shoulder);
+      next.hip = downgradeCollapse(next.hip);
+    }
+    if (thighBad) {
+      next.hip = downgradeCollapse(next.hip);
+      next.knee = downgradeCollapse(next.knee);
+    }
+    if (footBad) {
+      next.heel = downgradeCollapse(next.heel);
+      next.footIndex = downgradeCollapse(next.footIndex);
+    }
+    return { ...frame, landmarks: next };
+  });
 }
 
 /**
@@ -125,20 +278,6 @@ export function computeInteriorAngleDeg(
   return round((Math.acos(cos) * 180) / Math.PI, 1);
 }
 
-function median(values: number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
-}
-
-function percentile(values: number[], p: number): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const idx = Math.max(0, Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p)));
-  return sorted[idx];
-}
-
 /**
  * Smooths hip Y with a time-aware moving average (~0.25s) and bridges short gaps (<= 0.4s)
  * strictly for segmentation without mutating FrameData statuses.
@@ -148,7 +287,6 @@ function buildSmoothedHipY(frames: FrameData[], fpsEstimate: number): Array<numb
     f.landmarks.hip.status !== "missing" ? f.landmarks.hip.y : null
   );
 
-  // Bridge short missing gaps (<= MAX_GAP_BRIDGE_SEC) for segmentation trajectory only
   const filled = [...raw];
   for (let i = 0; i < filled.length; i += 1) {
     if (filled[i] !== null) continue;
@@ -202,12 +340,10 @@ function segmentReps(
   const standingY = percentile(validY, 0.2)!;
   const minDrop = Math.max(0.04, thighLenNormY * MIN_REP_DESCENT_THIGH_RATIO);
 
-  // Candidate local maxima of hip Y (image Y increases downward -> bottom of squat)
   const candidates: number[] = [];
   for (let i = 1; i < smoothedHipY.length - 1; i += 1) {
     const curr = smoothedHipY[i];
     if (curr === null) continue;
-    // Compare against nearest non-null neighbors so a remaining gap doesn't hide an adjacent peak
     let prevIdx = i - 1;
     while (prevIdx >= 0 && smoothedHipY[prevIdx] === null) prevIdx -= 1;
     let nextIdx = i + 1;
@@ -219,7 +355,6 @@ function segmentReps(
     }
   }
 
-  // Merge candidates within MIN_REP_SEPARATION_SEC, keeping the deepest point in each cluster
   const mergedBottoms: number[] = [];
   for (const idx of candidates) {
     if (mergedBottoms.length === 0) {
@@ -247,7 +382,6 @@ function segmentReps(
     const prevBound = r > 0 ? mergedBottoms[r - 1] : 0;
     const nextBound = r < mergedBottoms.length - 1 ? mergedBottoms[r + 1] : frames.length - 1;
 
-    // Walk backward to find rep start (lowest Y / highest hip before descent)
     let startIdx = roughBottomIdx;
     let bestStartY = bottomY;
     for (let i = roughBottomIdx - 1; i >= prevBound; i -= 1) {
@@ -260,7 +394,6 @@ function segmentReps(
       if (y <= recoveryCutoffY) break;
     }
 
-    // Walk forward to find rep end (lowest Y / highest hip after ascent)
     let endIdx = roughBottomIdx;
     let bestEndY = bottomY;
     for (let i = roughBottomIdx + 1; i <= nextBound; i += 1) {
@@ -273,7 +406,6 @@ function segmentReps(
       if (y <= recoveryCutoffY) break;
     }
 
-    // Exclude incomplete trailing dips or shallow walkout bobbing
     const ascentRecovery = bottomY - bestEndY;
     const descentDrop = bottomY - bestStartY;
     if (
@@ -285,7 +417,6 @@ function segmentReps(
       continue;
     }
 
-    // Refine bottomFrame to the exact deepest non-missing raw hip Y within ±3 frames
     let exactBottomIdx = roughBottomIdx;
     let deepestRawY = -Infinity;
     for (
@@ -405,7 +536,7 @@ function buildQualityDiagnostics(
 export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetrics {
   const {
     videoId = `vid-${Date.now()}`,
-    frames,
+    frames: rawFrames,
     barTrack,
     durationSec,
     width,
@@ -416,6 +547,9 @@ export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetri
     manualStepsUsed = [],
   } = input;
 
+  // Apply anatomical scale-collapse check so metrics stay honest even if caller didn't pre-run it
+  const frames = flagAnatomicalScaleCollapse(rawFrames, width, height);
+
   const getBar = (idx: number): BarTrackPoint =>
     barTrack?.[idx] ?? frames[idx]?.bar ?? {
       x: 0,
@@ -425,29 +559,13 @@ export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetri
       source: "unavailable",
     };
 
-  const thighLengthsPx: number[] = [];
-  const footLengthsPx: number[] = [];
-
-  for (const f of frames) {
-    if (f.landmarks.hip.status !== "missing" && f.landmarks.knee.status !== "missing") {
-      const hp = toPx(f.landmarks.hip, width, height);
-      const kp = toPx(f.landmarks.knee, width, height);
-      thighLengthsPx.push(Math.hypot(hp.x - kp.x, hp.y - kp.y));
-    }
-    if (f.landmarks.heel.status !== "missing" && f.landmarks.footIndex.status !== "missing") {
-      const hl = toPx(f.landmarks.heel, width, height);
-      const fi = toPx(f.landmarks.footIndex, width, height);
-      const fl = Math.hypot(hl.x - fi.x, hl.y - fi.y);
-      if (fl > 4) footLengthsPx.push(fl);
-    }
-  }
-
-  const medianThighPx = median(thighLengthsPx) ?? height * 0.2;
-  const medianFootPx = median(footLengthsPx);
+  const baselines = computeStandingBaselines(frames, width, height);
+  const standingThighPx = baselines.thighPx ?? height * 0.2;
+  const standingFootPx = baselines.footPx;
   const videoFacing = inferMajorityFacing(frames);
 
   const smoothedHipY = buildSmoothedHipY(frames, fpsEstimate);
-  const repRanges = segmentReps(frames, smoothedHipY, medianThighPx / Math.max(1, height));
+  const repRanges = segmentReps(frames, smoothedHipY, standingThighPx / Math.max(1, height));
 
   const reps: RepMetrics[] = repRanges.map((range, rIdx) => {
     const startFrame = frames[range.startIdx];
@@ -455,6 +573,47 @@ export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetri
     const endFrame = frames[range.endIdx];
     const lmB = bottomFrame.landmarks;
     const uncertainties: string[] = [];
+
+    // Check anatomical scale collapse & adjacent dropout-at-deeper-bar on bottomFrame
+    const bottomTorsoPx = segLenPx(lmB.shoulder, lmB.hip, width, height);
+    const bottomThighPx = segLenPx(lmB.hip, lmB.knee, width, height);
+    const bottomFootPx = segLenPx(lmB.heel, lmB.footIndex, width, height);
+
+    const torsoCollapsed =
+      bottomTorsoPx !== null &&
+      baselines.torsoPx !== null &&
+      Math.abs(bottomTorsoPx - baselines.torsoPx) / baselines.torsoPx > SCALE_COLLAPSE_DEVIATION;
+    const thighCollapsed =
+      bottomThighPx !== null &&
+      baselines.thighPx !== null &&
+      Math.abs(bottomThighPx - baselines.thighPx) / baselines.thighPx > THIGH_COLLAPSE_DEVIATION;
+    const footCollapsed =
+      bottomFootPx !== null &&
+      standingFootPx !== null &&
+      Math.abs(bottomFootPx - standingFootPx) / standingFootPx > SCALE_COLLAPSE_DEVIATION;
+
+    // Check if >=2 frames near bottom dropped pose while tracked bar continued deeper
+    const bottomBar = getBar(range.bottomIdx);
+    let droppedNearBottom = 0;
+    let deeperBarDuringDropout = false;
+    for (
+      let i = Math.max(range.startIdx, range.bottomIdx - 3);
+      i <= Math.min(range.endIdx, range.bottomIdx + 3);
+      i += 1
+    ) {
+      if (frames[i].landmarks.hip.status === "missing") {
+        droppedNearBottom += 1;
+        const b = getBar(i);
+        if (
+          b.status !== "missing" &&
+          bottomBar.status !== "missing" &&
+          b.y > bottomBar.y + 0.005
+        ) {
+          deeperBarDuringDropout = true;
+        }
+      }
+    }
+    const bottomDropoutCompromised = droppedNearBottom >= 2 && deeperBarDuringDropout;
 
     // Ascent check frame (~30% of ascent recovery above bottom)
     const startHipY = smoothedHipY[range.startIdx] ?? startFrame.landmarks.hip.y;
@@ -502,18 +661,22 @@ export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetri
         "Shoulder landmark was estimated at rep start or early ascent — back-angle ascent delta is approximate."
       );
     }
-    if (lmB.hip.status === "estimated" || lmB.knee.status === "estimated") {
+    if (torsoCollapsed || thighCollapsed) {
+      uncertainties.push(
+        "Anatomical scale collapse detected at bottom (>20% torso/thigh length deviation from standing baseline) — depth and bottom angles cannot be reliably assessed."
+      );
+    } else if (lmB.hip.status === "estimated" || lmB.knee.status === "estimated") {
       uncertainties.push(
         "Hip or knee landmark at bottom was estimated — depth and hip/knee angles carry added uncertainty."
       );
     }
+    if (bottomDropoutCompromised) {
+      uncertainties.push(
+        "Pose dropped out during deeper bar travel near rep bottom — true bottom frame may be deeper than measured."
+      );
+    }
     if (lmB.ankle.status === "estimated") {
       uncertainties.push("Ankle landmark at bottom was estimated — knee angle is approximate.");
-    }
-    if (lmB.heel.status === "estimated" || lmB.footIndex.status === "estimated") {
-      uncertainties.push(
-        "Heel or toe landmark at bottom was estimated — midfoot, heel-lift, and knee-over-toe metrics are approximate."
-      );
     }
 
     // Depth geometry (Ref p. 2, Figure 2-1 honesty)
@@ -522,9 +685,13 @@ export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetri
     if (lmB.hip.status !== "missing" && lmB.knee.status !== "missing") {
       const hp = toPx(lmB.hip, width, height);
       const kp = toPx(lmB.knee, width, height);
-      depthDeltaNorm = round((hp.y - kp.y) / Math.max(1, medianThighPx), 3);
-      depthBorderline = Math.abs(depthDeltaNorm) <= DEPTH_BORDERLINE_BAND;
-      if (depthBorderline) {
+      depthDeltaNorm = round((hp.y - kp.y) / Math.max(1, standingThighPx), 3);
+      depthBorderline =
+        Math.abs(depthDeltaNorm) <= DEPTH_BORDERLINE_BAND ||
+        torsoCollapsed ||
+        thighCollapsed ||
+        bottomDropoutCompromised;
+      if (Math.abs(depthDeltaNorm) <= DEPTH_BORDERLINE_BAND) {
         uncertainties.push(
           "Depth is near parallel; MediaPipe hip/knee joint centers differ slightly from Figure 2-1 shorts-crease and top-of-patella landmarks (borderline)."
         );
@@ -533,10 +700,10 @@ export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetri
       uncertainties.push("Hip or knee landmark missing at bottom — depth cannot be reliably measured.");
     }
 
-    // Bottom dwell time (frames within 3% of bottom depth)
+    // Bottom dwell time
     let dwellStart = range.bottomIdx;
     let dwellEnd = range.bottomIdx;
-    const dwellTolY = (medianThighPx / Math.max(1, height)) * BOTTOM_DWELL_DEPTH_BAND;
+    const dwellTolY = (standingThighPx / Math.max(1, height)) * BOTTOM_DWELL_DEPTH_BAND;
     while (
       dwellStart > range.startIdx &&
       frames[dwellStart - 1].landmarks.hip.status !== "missing" &&
@@ -556,19 +723,40 @@ export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetri
       2
     );
 
-    // Facing sign with video-wide majority fallback (+1 facing right, -1 facing left)
+    // Facing sign with video-wide majority fallback (+1 right, -1 left)
     const effectiveFacing = bottomFrame.facing !== "unknown" ? bottomFrame.facing : videoFacing;
     const facingSign = effectiveFacing === "right" ? 1 : effectiveFacing === "left" ? -1 : null;
 
-    // Foot midfoot X in pixels at bottom
-    const feetAvailable =
-      lmB.heel.status !== "missing" &&
-      lmB.footIndex.status !== "missing" &&
-      medianFootPx !== null &&
-      medianFootPx > 4;
-    const midfootPxX = feetAvailable
-      ? (toPx(lmB.heel, width, height).x + toPx(lmB.footIndex, width, height).x) * 0.5
-      : null;
+    // Stationary-foot anchor: if bottom foot shrank >20%, anchor midfoot/toe/footLen to standing frames
+    const bottomFeetPresent = lmB.heel.status !== "missing" && lmB.footIndex.status !== "missing";
+    const useStandingFootAnchor =
+      (footCollapsed || !bottomFeetPresent) &&
+      standingFootPx !== null &&
+      standingFootPx > 4 &&
+      baselines.midfootPxX !== null &&
+      baselines.toePxX !== null;
+
+    const effectiveFootPx = standingFootPx;
+    const midfootPxX = useStandingFootAnchor
+      ? baselines.midfootPxX
+      : bottomFeetPresent
+        ? (toPx(lmB.heel, width, height).x + toPx(lmB.footIndex, width, height).x) * 0.5
+        : null;
+    const toePxX = useStandingFootAnchor
+      ? baselines.toePxX
+      : lmB.footIndex.status !== "missing"
+        ? toPx(lmB.footIndex, width, height).x
+        : null;
+
+    if (footCollapsed && useStandingFootAnchor) {
+      uncertainties.push(
+        "Bottom foot landmarks collapsed (>20% length deviation) — anchored midfoot and toe reference to standing frames."
+      );
+    } else if (lmB.heel.status === "estimated" || lmB.footIndex.status === "estimated") {
+      uncertainties.push(
+        "Heel or toe landmark at bottom was estimated — midfoot, heel-lift, and knee-over-toe metrics are approximate."
+      );
+    }
 
     // Bar path metrics (Ref p. 8 & Ref p. 32) with outlier filtering
     const repBars: BarTrackPoint[] = [];
@@ -588,7 +776,6 @@ export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetri
       const observedRatio = observedBars.length / validBars.length;
       barTrackStatus = observedRatio >= 0.7 ? "observed" : "estimated";
 
-      // Prefer observed-only points when >=60% observed, plus 3-frame median to strip single-frame spikes
       const metricBars =
         observedRatio >= BAR_PREFER_OBSERVED_FRACTION && observedBars.length >= 3
           ? observedBars
@@ -598,15 +785,15 @@ export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetri
       const filteredXsPx = medianFilter1D(metricBars.map((b) => b.x * width));
       barVerticalDisplacementNorm = round(Math.max(...filteredYs) - Math.min(...filteredYs), 3);
 
-      if (feetAvailable && medianFootPx) {
+      if (effectiveFootPx && effectiveFootPx > 4) {
         barHorizontalDriftFootRatio = round(
-          (Math.max(...filteredXsPx) - Math.min(...filteredXsPx)) / medianFootPx,
+          (Math.max(...filteredXsPx) - Math.min(...filteredXsPx)) / effectiveFootPx,
           2
         );
         if (midfootPxX !== null && facingSign !== null) {
           const meanBarPxX = filteredXsPx.reduce((acc, v) => acc + v, 0) / filteredXsPx.length;
           barMidfootOffsetFootRatio = round(
-            ((meanBarPxX - midfootPxX) * facingSign) / medianFootPx,
+            ((meanBarPxX - midfootPxX) * facingSign) / effectiveFootPx,
             2
           );
         }
@@ -625,33 +812,39 @@ export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetri
     let kneeForwardOfToeFootRatio: number | null = null;
     if (
       lmB.knee.status !== "missing" &&
-      lmB.footIndex.status !== "missing" &&
-      medianFootPx &&
+      toePxX !== null &&
+      effectiveFootPx &&
+      effectiveFootPx > 4 &&
       facingSign !== null
     ) {
       const kneePxX = toPx(lmB.knee, width, height).x;
-      const toePxX = toPx(lmB.footIndex, width, height).x;
-      kneeForwardOfToeFootRatio = round(((kneePxX - toePxX) * facingSign) / medianFootPx, 2);
+      kneeForwardOfToeFootRatio = round(((kneePxX - toePxX) * facingSign) / effectiveFootPx, 2);
     }
 
-    // Heel lift anchored to THIS rep's own startFrame heel Y (immune to camera tilt between reps)
+    // Heel lift anchored to rep start heel Y; omit (null) if lower body suffered >20% scale collapse
     let heelLiftNorm: number | null = null;
-    let startHeel: LandmarkPoint | null =
-      startFrame.landmarks.heel.status !== "missing" ? startFrame.landmarks.heel : null;
-    if (!startHeel) {
-      for (let i = range.startIdx + 1; i <= Math.min(range.bottomIdx - 1, range.startIdx + 3); i += 1) {
-        if (frames[i].landmarks.heel.status !== "missing") {
-          startHeel = frames[i].landmarks.heel;
-          break;
+    if (footCollapsed || thighCollapsed) {
+      uncertainties.push(
+        "Lower-body scale collapse (>20% foot/thigh deviation) at bottom — heel lift omitted."
+      );
+    } else {
+      let startHeel: LandmarkPoint | null =
+        startFrame.landmarks.heel.status !== "missing" ? startFrame.landmarks.heel : null;
+      if (!startHeel) {
+        for (let i = range.startIdx + 1; i <= Math.min(range.bottomIdx - 1, range.startIdx + 3); i += 1) {
+          if (frames[i].landmarks.heel.status !== "missing") {
+            startHeel = frames[i].landmarks.heel;
+            break;
+          }
         }
       }
-    }
-    if (lmB.heel.status !== "missing" && startHeel && medianFootPx) {
-      const startHeelYPx = toPx(startHeel, width, height).y;
-      const bottomHeelYPx = toPx(lmB.heel, width, height).y;
-      heelLiftNorm = round((startHeelYPx - bottomHeelYPx) / medianFootPx, 2);
-      if (startHeel.status === "estimated") {
-        uncertainties.push("Rep-start heel landmark was estimated — heel-lift measurement is approximate.");
+      if (lmB.heel.status !== "missing" && startHeel && effectiveFootPx && effectiveFootPx > 4) {
+        const startHeelYPx = toPx(startHeel, width, height).y;
+        const bottomHeelYPx = toPx(lmB.heel, width, height).y;
+        heelLiftNorm = round((startHeelYPx - bottomHeelYPx) / effectiveFootPx, 2);
+        if (startHeel.status === "estimated") {
+          uncertainties.push("Rep-start heel landmark was estimated — heel-lift measurement is approximate.");
+        }
       }
     }
 
@@ -677,7 +870,7 @@ export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetri
 
     const bottomLandmarkStatuses: Record<string, PointStatus> = {
       shoulder: lmB.shoulder.status,
-      hip: lmB.hip.status,
+      hip: bottomDropoutCompromised && lmB.hip.status === "observed" ? "estimated" : lmB.hip.status,
       knee: lmB.knee.status,
       ankle: lmB.ankle.status,
       heel: lmB.heel.status,

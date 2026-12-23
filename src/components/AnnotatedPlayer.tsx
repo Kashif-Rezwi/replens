@@ -13,7 +13,7 @@ interface AnnotatedPlayerProps {
   height: number;
   durationSec: number;
   fpsEstimate: number;
-  timingMethod: "requestVideoFrameCallback" | "seeked_fallback";
+  timingMethod: "stepped_seek" | "requestVideoFrameCallback" | "seeked_fallback";
   multiPersonFrames: number;
   barTracking: BarTrackingResult;
   metrics: VideoMetrics;
@@ -43,6 +43,9 @@ const LABELED_JOINTS: Array<{ key: keyof FrameData["landmarks"]; label: string }
   { key: "knee", label: "Knee" },
   { key: "ankle", label: "Ankle" },
 ];
+
+// Engineering heuristic: never draw stale body/bar markers when playback time is >250ms away from nearest tracked frame
+const MAX_STALE_FRAME_DELTA_SEC = 0.25;
 
 function pluralizeRep(count: number): string {
   return count === 1 ? "1 rep" : `${count} reps`;
@@ -139,6 +142,7 @@ export function AnnotatedPlayer({
   const videoRef = useRef<VideoWithRVFC | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [activeFrame, setActiveFrame] = useState<FrameData | null>(frames[0] ?? null);
+  const [frameIsStale, setFrameIsStale] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [seedMode, setSeedMode] = useState(false);
@@ -206,7 +210,11 @@ export function AnnotatedPlayer({
       ctx.clearRect(0, 0, elW, elH);
 
       setCurrentTimeSec(timeSec);
-      const frame = findNearestFrame(frames, timeSec);
+      const nearest = findNearestFrame(frames, timeSec);
+      const isStale =
+        !nearest || Math.abs(timeSec - nearest.mediaTimeSec) > MAX_STALE_FRAME_DELTA_SEC;
+      setFrameIsStale((prev) => (prev === isStale ? prev : isStale));
+      const frame = isStale ? null : nearest;
       setActiveFrame((prev) => (prev === frame ? prev : frame));
       if (!frame) {
         ctx.restore();
@@ -466,7 +474,8 @@ export function AnnotatedPlayer({
 
   const stepFrame = (delta: -1 | 1) => {
     if (frames.length === 0) return;
-    const currIdx = activeFrame?.frameIndex ?? 0;
+    const baseFrame = activeFrame ?? findNearestFrame(frames, currentTimeSec);
+    const currIdx = baseFrame?.frameIndex ?? 0;
     const nextIdx = Math.max(0, Math.min(frames.length - 1, currIdx + delta));
     seekToTime(frames[nextIdx].mediaTimeSec);
   };
@@ -655,23 +664,29 @@ export function AnnotatedPlayer({
 
             {/* Clean top-right HUD only (legend moved outside video so it never collides) */}
             <div className="pointer-events-none absolute top-3 right-3 flex flex-col items-end gap-1.5">
-              <div className="rounded-md bg-zinc-950/85 px-2.5 py-1.5 text-right font-mono text-[11px] text-zinc-100 backdrop-blur-sm">
-                <div>
-                  {activeRep
-                    ? `Rep ${activeRep.repNumber} / ${metrics.reps.length}`
-                    : metrics.reps.length > 0
-                      ? `Standing (${pluralizeRep(metrics.reps.length)})`
-                      : "0 reps"}
+              {frameIsStale ? (
+                <div className="rounded-md border border-zinc-700 bg-zinc-950/90 px-2.5 py-1.5 text-right font-mono text-[11px] text-zinc-400 backdrop-blur-sm">
+                  No tracked frame at this timestamp
                 </div>
-                <div className="text-zinc-400">
-                  Back:{" "}
-                  {liveBack.deg !== null
-                    ? `${liveBack.estimated ? "~" : ""}${liveBack.deg.toFixed(0)}°${
-                        liveBack.estimated ? " (est.)" : ""
-                      }`
-                    : "—"}
+              ) : (
+                <div className="rounded-md bg-zinc-950/85 px-2.5 py-1.5 text-right font-mono text-[11px] text-zinc-100 backdrop-blur-sm">
+                  <div>
+                    {activeRep
+                      ? `Rep ${activeRep.repNumber} / ${metrics.reps.length}`
+                      : metrics.reps.length > 0
+                        ? `Standing (${pluralizeRep(metrics.reps.length)})`
+                        : "0 reps"}
+                  </div>
+                  <div className="text-zinc-400">
+                    Back:{" "}
+                    {liveBack.deg !== null
+                      ? `${liveBack.estimated ? "~" : ""}${liveBack.deg.toFixed(0)}°${
+                          liveBack.estimated ? " (est.)" : ""
+                        }`
+                      : "—"}
+                  </div>
                 </div>
-              </div>
+              )}
               {bottomBadgeState === "exact" && activeRep && (
                 <div className="rounded-md border border-rose-400/70 bg-rose-500/90 px-2.5 py-1 font-mono text-[11px] font-semibold text-white shadow">
                   BOTTOM · REP {activeRep.repNumber}
@@ -845,6 +860,7 @@ export function AnnotatedPlayer({
                 const pt = activeFrame?.landmarks[key];
                 const status: PointStatus = pt?.status ?? "missing";
                 const isPlateOccluded = pt?.reason === "occluded_by_plate";
+                const isScaleCollapsed = pt?.reason === "anatomical_scale_collapse";
                 return (
                   <span
                     key={key}
@@ -856,6 +872,8 @@ export function AnnotatedPlayer({
                     <span>{status}</span>
                     {isPlateOccluded ? (
                       <span className="text-amber-300">(occluded by plate)</span>
+                    ) : isScaleCollapsed ? (
+                      <span className="text-amber-300">(scale collapse)</span>
                     ) : (
                       pt &&
                       status !== "missing" && (

@@ -4,25 +4,37 @@ import type { GrayscaleFrame } from "@/lib/vision/poseTracker";
 /**
  * Side-view barbell / weight plate disc tracker.
  *
- * Fallback order (strictly enforced):
- *   1. Automatic circular plate-disc detection + circular-masked ZNCC tracker ("auto_plate")
- *   2. One-click plate seed + circular-masked ZNCC tracker ("manual_seed_plate")
- *   3. Unavailable ("unavailable", status: "missing") — NEVER falls back to a shoulder proxy.
+ * Key design choices (verified against cluttered gym recordings):
+ *   - Tracks ONLY the tight inner hub/core disc (patchRadius <= 0.50 * outerRadius),
+ *     keeping 100% of the correlation pixels inside the black bumper plate so shifting
+ *     ceiling lights, rings, or racks behind the plate never hijack the lock.
+ *   - Correlates against the FROZEN seed template (zero runaway EMA drift).
+ *   - Stores the full OUTER bumper-plate disc radius in `radiusNorm` so the overlay ring
+ *     and `occlusion.ts` accurately mask plate-occluded shoulders/ears/nose.
+ *   - Strictly enforces fallback order:
+ *       1. auto_plate (validated by bar-hip vertical correlation >= 0.5)
+ *       2. manual_seed_plate (1-click plate seed, disclosed)
+ *       3. unavailable (status: "missing") — NEVER falls back to a shoulder proxy.
  *
  * All numeric constants below are engineering heuristics for browser computer vision,
  * NOT rules from the reference PDF.
  */
-const AUTO_CIRCLE_MIN_SCORE = 14; // engineering heuristic: minimum radial edge alignment strength
-const ZNCC_OBSERVED_THRESHOLD = 0.65; // engineering heuristic: high-confidence template lock
-const ZNCC_ESTIMATED_THRESHOLD = 0.45; // engineering heuristic: degraded/blurred template lock
-const TEMPLATE_EMA_ALPHA = 0.08; // engineering heuristic: gentle appearance adaptation
+const AUTO_CIRCLE_MIN_SCORE = 14; // engineering heuristic: min radial edge alignment strength
+const ZNCC_OBSERVED_THRESHOLD = 0.65; // engineering heuristic: high-confidence inner-hub lock
+const ZNCC_ESTIMATED_THRESHOLD = 0.45; // engineering heuristic: degraded/blurred lock
 const MIN_VALID_TRACK_FRACTION = 0.5; // engineering heuristic: min fraction of non-missing bar frames
-const MAX_STEP_PER_FRAME_NORM = 0.075; // engineering heuristic: local search window half-size
-const HORIZONTAL_JUMP_WEIGHT = 2.0; // engineering heuristic: penalize lateral hops more than vertical squat travel
-const SPATIAL_JUMP_PENALTY = 0.6; // engineering heuristic: mild proximity prior inside search window
-const DEFAULT_PLATE_RADIUS_NORM = 0.085; // engineering heuristic: fallback plate radius (~45cm plate in side view)
+const MAX_STEP_X_NORM = 0.055; // engineering heuristic: horizontal search half-width per frame
+const MAX_STEP_Y_NORM = 0.065; // engineering heuristic: vertical search half-height per frame
+const HORIZONTAL_JUMP_WEIGHT = 2.5; // engineering heuristic: penalize lateral slips more than vertical travel
+const SPATIAL_JUMP_PENALTY = 0.55; // engineering heuristic: mild proximity prior inside search window
+const INNER_CORE_RADIUS_RATIO = 0.46; // engineering heuristic: <= 0.50 * outerRadius keeps patch inside plate
+const OUTER_PLATE_MIN_NORM = 0.11; // engineering heuristic: prevent locking occlusion radius onto inner metal sleeve
+const OUTER_PLATE_MAX_NORM = 0.2; // engineering heuristic: max expected 45cm plate radius in side view
+const OUTER_PLATE_DEFAULT_NORM = 0.155; // engineering heuristic: typical Olympic 45cm plate radius in portrait side view
+const OUTER_PLATE_TORSO_FLOOR_RATIO = 0.28; // engineering heuristic: 22.5cm radius >= ~28% of standing torso
 const STATIC_LOCK_MIN_HIP_RANGE = 0.08; // engineering heuristic: hip movement indicating active squatting
 const STATIC_LOCK_MIN_BAR_RATIO = 0.25; // engineering heuristic: bar must move >=25% of hip vertical range
+const AUTO_MIN_BAR_HIP_CORR = 0.5; // engineering heuristic: require positive barY/hipY correlation on auto_plate
 
 export interface ManualPlateSeed {
   x: number; // normalized [0, 1]
@@ -60,7 +72,6 @@ function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
-/** Builds circular pixel offsets inside radius `halfSize` so shifting background corners are excluded */
 function buildCircularMask(halfSize: number): CircularMask {
   const xs: number[] = [];
   const ys: number[] = [];
@@ -81,7 +92,6 @@ function buildCircularMask(halfSize: number): CircularMask {
   };
 }
 
-/** Computes image gradient (gx, gy) at integer pixel (x, y) via central differences */
 function sampleGradient(
   frame: GrayscaleFrame,
   x: number,
@@ -95,10 +105,6 @@ function sampleGradient(
   return { gx, gy };
 }
 
-/**
- * Scores how strongly a circle of radius `rPx` centered at `(cx, cy)` matches a circular plate rim
- * by measuring gradient alignment along radial directions around 16 perimeter samples.
- */
 function scoreCircleRim(
   frame: GrayscaleFrame,
   cx: number,
@@ -128,8 +134,7 @@ function scoreCircleRim(
   return (Math.abs(signedSum) / samples) * consistency;
 }
 
-/** Estimates best plate radius around a given center (cx, cy) within expected pixel radii */
-function estimatePlateRadiusPx(
+function estimateOuterPlateRadiusPx(
   frame: GrayscaleFrame,
   cx: number,
   cy: number,
@@ -138,7 +143,7 @@ function estimatePlateRadiusPx(
 ): { radiusPx: number; score: number } {
   let bestR = Math.round((minR + maxR) * 0.5);
   let bestScore = -1;
-  const step = Math.max(1, Math.round((maxR - minR) / 6));
+  const step = Math.max(1, Math.round((maxR - minR) / 7));
 
   for (let r = minR; r <= maxR; r += step) {
     const score = scoreCircleRim(frame, cx, cy, r);
@@ -150,14 +155,33 @@ function estimatePlateRadiusPx(
   return { radiusPx: bestR, score: bestScore };
 }
 
-/**
- * Attempts automatic circular plate-disc detection in a shoulder-anchored ROI on an early clear frame.
- * Returns null if no confident circular plate rim is found.
- */
+/** Computes standing torso pixel height in thumbnail space to floor the outer plate disc radius */
+function estimateStandingTorsoThumbPx(
+  frames: FrameData[],
+  thumbW: number,
+  thumbH: number
+): number {
+  const pairs: Array<{ hipY: number; torsoPx: number }> = [];
+  for (const f of frames) {
+    if (f.landmarks.shoulder.status !== "missing" && f.landmarks.hip.status !== "missing") {
+      const torsoPx = Math.hypot(
+        (f.landmarks.shoulder.x - f.landmarks.hip.x) * thumbW,
+        (f.landmarks.shoulder.y - f.landmarks.hip.y) * thumbH
+      );
+      pairs.push({ hipY: f.landmarks.hip.y, torsoPx });
+    }
+  }
+  if (pairs.length === 0) return thumbH * 0.16;
+  pairs.sort((a, b) => a.hipY - b.hipY);
+  const standing = pairs.slice(0, Math.max(1, Math.ceil(pairs.length * 0.35)));
+  const lengths = standing.map((p) => p.torsoPx).sort((a, b) => a - b);
+  return lengths[Math.floor(lengths.length / 2)];
+}
+
 function detectAutoPlateSeed(
   frames: FrameData[],
   thumbnails: GrayscaleFrame[]
-): { frameIndex: number; cx: number; cy: number; radiusPx: number; score: number } | null {
+): { frameIndex: number; cx: number; cy: number; outerRadiusPx: number; score: number } | null {
   const anchorIdx = frames.findIndex(
     (f) => f.landmarks.shoulder.status !== "missing" && f.landmarks.hip.status !== "missing"
   );
@@ -167,33 +191,29 @@ function detectAutoPlateSeed(
   const lm = frames[anchorIdx].landmarks;
   const shX = lm.shoulder.x * thumb.width;
   const shY = lm.shoulder.y * thumb.height;
-  const hipX = lm.hip.x * thumb.width;
-  const hipY = lm.hip.y * thumb.height;
-  const torsoPx = Math.hypot(shX - hipX, shY - hipY);
+  const torsoPx = estimateStandingTorsoThumbPx(frames, thumb.width, thumb.height);
   if (torsoPx < 12) return null;
 
-  // Engineering heuristic: Olympic 45cm plate radius is ~0.20–0.45 of torso height in side view
-  const minR = Math.max(6, Math.round(torsoPx * 0.2));
-  const maxR = Math.min(
-    Math.round(Math.min(thumb.width, thumb.height) * 0.25),
-    Math.round(torsoPx * 0.45)
+  const minR = Math.max(
+    Math.round(thumb.width * OUTER_PLATE_MIN_NORM),
+    Math.round(torsoPx * OUTER_PLATE_TORSO_FLOOR_RATIO)
   );
-  if (maxR <= minR) return null;
+  const maxR = Math.max(minR + 4, Math.round(thumb.width * OUTER_PLATE_MAX_NORM));
 
-  const roiHalf = Math.round(torsoPx * 0.45);
+  const roiHalf = Math.round(torsoPx * 0.5);
   const xStart = clamp(Math.round(shX - roiHalf), minR + 2, thumb.width - minR - 3);
   const xEnd = clamp(Math.round(shX + roiHalf), minR + 2, thumb.width - minR - 3);
   const yStart = clamp(Math.round(shY - roiHalf * 0.8), minR + 2, thumb.height - minR - 3);
   const yEnd = clamp(Math.round(shY + roiHalf * 0.7), minR + 2, thumb.height - minR - 3);
 
-  let best = { cx: shX, cy: shY, radiusPx: Math.round((minR + maxR) * 0.5), score: -1 };
+  let best = { cx: shX, cy: shY, outerRadiusPx: Math.round((minR + maxR) * 0.5), score: -1 };
   const coarseStep = 3;
 
   for (let y = yStart; y <= yEnd; y += coarseStep) {
     for (let x = xStart; x <= xEnd; x += coarseStep) {
-      const est = estimatePlateRadiusPx(thumb, x, y, minR, maxR);
+      const est = estimateOuterPlateRadiusPx(thumb, x, y, minR, maxR);
       if (est.score > best.score) {
-        best = { cx: x, cy: y, radiusPx: est.radiusPx, score: est.score };
+        best = { cx: x, cy: y, outerRadiusPx: est.radiusPx, score: est.score };
       }
     }
   }
@@ -203,9 +223,9 @@ function detectAutoPlateSeed(
     for (let dx = -2; dx <= 2; dx += 1) {
       const cx = clamp(refineBase.cx + dx, minR + 2, thumb.width - minR - 3);
       const cy = clamp(refineBase.cy + dy, minR + 2, thumb.height - minR - 3);
-      const score = scoreCircleRim(thumb, cx, cy, refineBase.radiusPx);
+      const score = scoreCircleRim(thumb, cx, cy, refineBase.outerRadiusPx);
       if (score > best.score) {
-        best = { cx, cy, radiusPx: refineBase.radiusPx, score };
+        best = { cx, cy, outerRadiusPx: refineBase.outerRadiusPx, score };
       }
     }
   }
@@ -216,7 +236,7 @@ function detectAutoPlateSeed(
     frameIndex: anchorIdx,
     cx: best.cx,
     cy: best.cy,
-    radiusPx: best.radiusPx,
+    outerRadiusPx: best.outerRadiusPx,
     score: best.score,
   };
 }
@@ -240,7 +260,6 @@ function extractCircularPatch(
   return patch;
 }
 
-/** Circular-masked Zero-Mean Normalized Cross-Correlation (ZNCC) in [-1, 1] */
 function computeCircularZncc(
   template: Float32Array,
   tMean: number,
@@ -308,42 +327,53 @@ function spatialJumpPenalty(
   return Math.hypot(dxNorm * HORIZONTAL_JUMP_WEIGHT, dyNorm) * SPATIAL_JUMP_PENALTY;
 }
 
-function trackTemplateDirection(
+/**
+ * Tracks the inner hub/core template in one temporal direction using the FROZEN seed template
+ * (no EMA drift), while recording the full outer bumper-plate radius for occlusion masking.
+ */
+function trackFrozenTemplateDirection(
   thumbnails: GrayscaleFrame[],
   startIdx: number,
   step: 1 | -1,
   initialCx: number,
   initialCy: number,
-  radiusPx: number,
+  outerRadiusPx: number,
   mask: CircularMask,
-  initialTemplate: Float32Array,
+  frozenTemplate: Float32Array,
+  frozenStats: { mean: number; denom: number },
   source: "auto_plate" | "manual_seed_plate",
   output: BarTrackPoint[]
 ) {
   const halfSize = mask.halfSize;
-  const template = new Float32Array(initialTemplate);
-  let stats = templateStats(template);
   let prevCx = initialCx;
   let prevCy = initialCy;
 
   for (let i = startIdx + step; i >= 0 && i < thumbnails.length; i += step) {
     const thumb = thumbnails[i];
-    const searchHalfX = Math.max(6, Math.round(thumb.width * MAX_STEP_PER_FRAME_NORM));
-    const searchHalfY = Math.max(10, Math.round(thumb.height * MAX_STEP_PER_FRAME_NORM));
+    const searchHalfX = Math.max(6, Math.round(thumb.width * MAX_STEP_X_NORM));
+    const searchHalfY = Math.max(10, Math.round(thumb.height * MAX_STEP_Y_NORM));
 
     let bestCx = Math.round(prevCx);
     let bestCy = Math.round(prevCy);
     let bestObjective = -Infinity;
     let bestRawZncc = 0;
 
-    // Coarse 2px pass with horizontal-dominant proximity prior
+    // Coarse 2px pass
     for (let dy = -searchHalfY; dy <= searchHalfY; dy += 2) {
       const cy = Math.round(prevCy + dy);
       if (cy < halfSize || cy >= thumb.height - halfSize) continue;
       for (let dx = -searchHalfX; dx <= searchHalfX; dx += 2) {
         const cx = Math.round(prevCx + dx);
         if (cx < halfSize || cx >= thumb.width - halfSize) continue;
-        const zncc = computeCircularZncc(template, stats.mean, stats.denom, thumb, cx, cy, mask);
+        const zncc = computeCircularZncc(
+          frozenTemplate,
+          frozenStats.mean,
+          frozenStats.denom,
+          thumb,
+          cx,
+          cy,
+          mask
+        );
         const obj = zncc - spatialJumpPenalty(cx, cy, prevCx, prevCy, thumb.width, thumb.height);
         if (obj > bestObjective) {
           bestObjective = obj;
@@ -363,7 +393,15 @@ function trackTemplateDirection(
       for (let dx = -1; dx <= 1; dx += 1) {
         const cx = refineX + dx;
         if (cx < halfSize || cx >= thumb.width - halfSize) continue;
-        const zncc = computeCircularZncc(template, stats.mean, stats.denom, thumb, cx, cy, mask);
+        const zncc = computeCircularZncc(
+          frozenTemplate,
+          frozenStats.mean,
+          frozenStats.denom,
+          thumb,
+          cx,
+          cy,
+          mask
+        );
         const obj = zncc - spatialJumpPenalty(cx, cy, prevCx, prevCy, thumb.width, thumb.height);
         if (obj > bestObjective) {
           bestObjective = obj;
@@ -376,13 +414,13 @@ function trackTemplateDirection(
 
     const confidence = clamp(bestRawZncc, 0, 1);
     const status = classifyBarStatus(confidence);
-    const radiusNorm = Number((radiusPx / thumb.width).toFixed(4));
+    const outerRadiusNorm = Number((outerRadiusPx / thumb.width).toFixed(4));
 
     if (status === "missing") {
       output[i] = {
-        x: prevCx / thumb.width,
-        y: prevCy / thumb.height,
-        radiusNorm,
+        x: Number((prevCx / thumb.width).toFixed(4)),
+        y: Number((prevCy / thumb.height).toFixed(4)),
+        radiusNorm: outerRadiusNorm,
         confidence: Number(confidence.toFixed(3)),
         status: "missing",
         source,
@@ -393,18 +431,10 @@ function trackTemplateDirection(
     prevCx = bestCx;
     prevCy = bestCy;
 
-    if (status === "observed") {
-      const fresh = extractCircularPatch(thumb, bestCx, bestCy, mask);
-      for (let k = 0; k < template.length; k += 1) {
-        template[k] = template[k] * (1 - TEMPLATE_EMA_ALPHA) + fresh[k] * TEMPLATE_EMA_ALPHA;
-      }
-      stats = templateStats(template);
-    }
-
     output[i] = {
       x: Number((bestCx / thumb.width).toFixed(4)),
       y: Number((bestCy / thumb.height).toFixed(4)),
-      radiusNorm,
+      radiusNorm: outerRadiusNorm,
       confidence: Number(confidence.toFixed(3)),
       status,
       source,
@@ -436,8 +466,40 @@ export function smoothBarTrack(points: BarTrackPoint[]): BarTrackPoint[] {
   });
 }
 
-/** Rejects false auto-locks stuck on stationary background racks/plates when hips clearly moved */
-function isStuckOnStaticBackground(frames: FrameData[], points: BarTrackPoint[]): boolean {
+/** Pearson correlation coefficient r in [-1, 1] (null if < 5 pairs or zero variance) */
+export function computeBarHipCorrelation(
+  frames: FrameData[],
+  points: BarTrackPoint[]
+): number | null {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (let i = 0; i < Math.min(frames.length, points.length); i += 1) {
+    const hip = frames[i].landmarks.hip;
+    const bar = points[i];
+    if (hip.status !== "missing" && bar.status !== "missing") {
+      xs.push(hip.y);
+      ys.push(bar.y);
+    }
+  }
+  if (xs.length < 5) return null;
+  const meanX = xs.reduce((a, b) => a + b, 0) / xs.length;
+  const meanY = ys.reduce((a, b) => a + b, 0) / ys.length;
+  let num = 0;
+  let sx = 0;
+  let sy = 0;
+  for (let i = 0; i < xs.length; i += 1) {
+    const dx = xs[i] - meanX;
+    const dy = ys[i] - meanY;
+    num += dx * dy;
+    sx += dx * dx;
+    sy += dy * dy;
+  }
+  const denom = Math.sqrt(sx * sy);
+  return denom > 1e-6 ? num / denom : 0;
+}
+
+/** Rejects false auto-locks stuck on stationary background racks/plates or uncorrelated with hip motion */
+export function isAutoBarTrackInvalid(frames: FrameData[], points: BarTrackPoint[]): boolean {
   let minHipY = Infinity;
   let maxHipY = -Infinity;
   let minBarY = Infinity;
@@ -458,7 +520,16 @@ function isStuckOnStaticBackground(frames: FrameData[], points: BarTrackPoint[])
 
   const hipRange = maxHipY > minHipY ? maxHipY - minHipY : 0;
   const barRange = maxBarY > minBarY ? maxBarY - minBarY : 0;
-  return hipRange >= STATIC_LOCK_MIN_HIP_RANGE && barRange < hipRange * STATIC_LOCK_MIN_BAR_RATIO;
+  if (hipRange >= STATIC_LOCK_MIN_HIP_RANGE && barRange < hipRange * STATIC_LOCK_MIN_BAR_RATIO) {
+    return true;
+  }
+
+  const corr = computeBarHipCorrelation(frames, points);
+  if (hipRange >= STATIC_LOCK_MIN_HIP_RANGE && (corr === null || corr < AUTO_MIN_BAR_HIP_CORR)) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -483,21 +554,27 @@ export function trackBarbell(
   let seedFrameIdx: number;
   let seedCx: number;
   let seedCy: number;
-  let radiusPx: number;
+  let outerRadiusPx: number;
   let source: "auto_plate" | "manual_seed_plate";
 
   if (manualSeed) {
     seedFrameIdx = clamp(manualSeed.frameIndex, 0, thumbnails.length - 1);
     const thumb = thumbnails[seedFrameIdx];
-    seedCx = clamp(Math.round(manualSeed.x * thumb.width), 8, thumb.width - 9);
-    seedCy = clamp(Math.round(manualSeed.y * thumb.height), 8, thumb.height - 9);
-    const minR = Math.max(6, Math.round(thumb.width * 0.04));
-    const maxR = Math.max(minR + 4, Math.round(thumb.width * 0.16));
-    const est = estimatePlateRadiusPx(thumb, seedCx, seedCy, minR, maxR);
-    radiusPx =
-      est.score >= AUTO_CIRCLE_MIN_SCORE * 0.6
+    seedCx = clamp(Math.round(manualSeed.x * thumb.width), 10, thumb.width - 11);
+    seedCy = clamp(Math.round(manualSeed.y * thumb.height), 10, thumb.height - 11);
+
+    // Estimate FULL outer bumper plate radius with an anatomical floor so it never locks onto the tiny inner sleeve
+    const torsoPx = estimateStandingTorsoThumbPx(frames, thumb.width, thumb.height);
+    const minOuterR = Math.max(
+      Math.round(thumb.width * OUTER_PLATE_MIN_NORM),
+      Math.round(torsoPx * OUTER_PLATE_TORSO_FLOOR_RATIO)
+    );
+    const maxOuterR = Math.max(minOuterR + 4, Math.round(thumb.width * OUTER_PLATE_MAX_NORM));
+    const est = estimateOuterPlateRadiusPx(thumb, seedCx, seedCy, minOuterR, maxOuterR);
+    outerRadiusPx =
+      est.score >= AUTO_CIRCLE_MIN_SCORE * 0.5
         ? est.radiusPx
-        : Math.max(8, Math.round(thumb.width * DEFAULT_PLATE_RADIUS_NORM));
+        : Math.max(minOuterR, Math.round(thumb.width * OUTER_PLATE_DEFAULT_NORM));
     source = "manual_seed_plate";
   } else {
     const auto = detectAutoPlateSeed(frames, thumbnails);
@@ -514,46 +591,51 @@ export function trackBarbell(
     seedFrameIdx = auto.frameIndex;
     seedCx = auto.cx;
     seedCy = auto.cy;
-    radiusPx = auto.radiusPx;
+    outerRadiusPx = auto.outerRadiusPx;
     source = "auto_plate";
   }
 
   const seedThumb = thumbnails[seedFrameIdx];
-  const halfSize = clamp(Math.round(radiusPx * 0.9), 8, 18);
-  const mask = buildCircularMask(halfSize);
-  const initialTemplate = extractCircularPatch(seedThumb, seedCx, seedCy, mask);
+  // Track ONLY the tight inner hub/core patch (<= 0.50 * outerRadius) so shifting gym background stays outside the patch
+  const innerPatchRadius = clamp(Math.round(outerRadiusPx * INNER_CORE_RADIUS_RATIO), 8, 16);
+  const mask = buildCircularMask(innerPatchRadius);
+  const frozenTemplate = extractCircularPatch(seedThumb, seedCx, seedCy, mask);
+  const frozenStats = templateStats(frozenTemplate);
+  const outerRadiusNorm = Number((outerRadiusPx / seedThumb.width).toFixed(4));
 
   const rawPoints = unavailablePoints(frames.length);
   rawPoints[seedFrameIdx] = {
     x: Number((seedCx / seedThumb.width).toFixed(4)),
     y: Number((seedCy / seedThumb.height).toFixed(4)),
-    radiusNorm: Number((radiusPx / seedThumb.width).toFixed(4)),
+    radiusNorm: outerRadiusNorm,
     confidence: 1,
     status: "observed",
     source,
   };
 
-  trackTemplateDirection(
+  trackFrozenTemplateDirection(
     thumbnails,
     seedFrameIdx,
     1,
     seedCx,
     seedCy,
-    radiusPx,
+    outerRadiusPx,
     mask,
-    initialTemplate,
+    frozenTemplate,
+    frozenStats,
     source,
     rawPoints
   );
-  trackTemplateDirection(
+  trackFrozenTemplateDirection(
     thumbnails,
     seedFrameIdx,
     -1,
     seedCx,
     seedCy,
-    radiusPx,
+    outerRadiusPx,
     mask,
-    initialTemplate,
+    frozenTemplate,
+    frozenStats,
     source,
     rawPoints
   );
@@ -572,14 +654,14 @@ export function trackBarbell(
     };
   }
 
-  if (!manualSeed && isStuckOnStaticBackground(frames, points)) {
+  if (!manualSeed && isAutoBarTrackInvalid(frames, points)) {
     return {
       points: unavailablePoints(frames.length),
       source: "unavailable",
       manualSeedUsed: false,
       validFraction: Number(validFraction.toFixed(3)),
       failureReason:
-        "Automatic tracker locked onto a stationary background object instead of the moving plate. Use 1-click plate seed to anchor the plate.",
+        "Automatic tracker did not correlate with vertical squat movement (likely background rack lock). Use 1-click plate seed to anchor the plate.",
     };
   }
 

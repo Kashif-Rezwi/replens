@@ -81,6 +81,37 @@ describe("applyPlateOcclusion", () => {
     expect(squareResult.landmarks.shoulder.reason).toBe("occluded_by_plate");
   });
 
+  it("masks shoulder and head across the full outer bumper-plate disc rather than only an inner sleeve", () => {
+    // Portrait 608x1080 -> aspectRatio = 0.563
+    // Plate center at (0.56, 0.45), shoulder at (0.59, 0.49) -> width-normalized dist ≈ 0.077
+    // Inner metal sleeve (rNorm=0.05) misses it; full outer bumper plate (rNorm=0.155) catches it!
+    const frame = makeFrame({
+      shoulder: pt(0.59, 0.49, "observed", 0.99),
+      ear: pt(0.54, 0.41, "observed", 0.95),
+    });
+    const innerSleeveOnly: BarTrackPoint = {
+      x: 0.56,
+      y: 0.45,
+      radiusNorm: 0.05,
+      confidence: 0.9,
+      status: "observed",
+      source: "manual_seed_plate",
+    };
+    const fullOuterDisc: BarTrackPoint = {
+      ...innerSleeveOnly,
+      radiusNorm: 0.155,
+    };
+
+    const [innerRes] = applyPlateOcclusion([frame], [innerSleeveOnly], 608 / 1080);
+    expect(innerRes.landmarks.shoulder.status).toBe("observed");
+
+    const [outerRes] = applyPlateOcclusion([frame], [fullOuterDisc], 608 / 1080);
+    expect(outerRes.landmarks.shoulder.status).toBe("estimated");
+    expect(outerRes.landmarks.shoulder.reason).toBe("occluded_by_plate");
+    expect(outerRes.landmarks.ear.status).toBe("estimated");
+    expect(outerRes.landmarks.ear.reason).toBe("occluded_by_plate");
+  });
+
   it("leaves missing landmarks and frames without bar tracking untouched", () => {
     const frame = makeFrame({
       shoulder: { x: 0.5, y: 0.3, visibility: 0.1, status: "missing", reason: "low_visibility" },
