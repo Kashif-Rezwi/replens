@@ -5,6 +5,7 @@ import type {
   RepMetrics,
   SkillDocument,
   SkillRule,
+  UncertaintyTopic,
   VideoMetrics,
 } from "@/lib/types";
 import { formatSkillCitation } from "@/lib/eval/loadSkill";
@@ -57,24 +58,6 @@ const HUMAN_METRIC_LABELS: Record<NumericRepMetricField, string> = {
   headTiltDeg: "head-tilt measurement",
 };
 
-type UncertaintyTopic =
-  | "shoulder_bottom"
-  | "shoulder_ascent"
-  | "upper_scale_collapse"
-  | "hip_or_knee_estimated"
-  | "bottom_dropout"
-  | "ankle_estimated"
-  | "depth_borderline"
-  | "depth_missing"
-  | "foot_anchor"
-  | "foot_estimated"
-  | "feet_unavailable"
-  | "bar_tracking"
-  | "heel_collapse"
-  | "heel_start"
-  | "head_tilt"
-  | "other";
-
 function classifyUncertaintyTopic(note: string): UncertaintyTopic {
   const lower = note.toLowerCase();
   if (lower.includes("shoulder landmark at bottom")) return "shoulder_bottom";
@@ -111,16 +94,32 @@ function classifyUncertaintyTopic(note: string): UncertaintyTopic {
   return "other";
 }
 
+/**
+ * Derives allowed uncertainty topics strictly from declarative `evaluationSpec` fields
+ * (explicit `uncertaintyTopics`, `requiredLandmarks`, `requiresBarTrack`, `rejectBorderlineDepth`,
+ * and configured `metricField`s)—zero hardcoded exercise rule IDs.
+ */
 function getAllowedTopicsForRule(rule: SkillRule, rep: RepMetrics): Set<UncertaintyTopic> {
-  const topics = new Set<UncertaintyTopic>();
-  const req = new Set(rule.evaluationSpec.requiredLandmarks);
+  const spec = rule.evaluationSpec;
+  if (spec.uncertaintyTopics && spec.uncertaintyTopics.length > 0) {
+    return new Set(spec.uncertaintyTopics);
+  }
 
-  // Explicit topic scoping per landmark/metric so unrelated uncertainties never bleed across cards
-  if (rule.evaluationSpec.requiresBarTrack) {
+  const topics = new Set<UncertaintyTopic>();
+  const req = new Set(spec.requiredLandmarks);
+  const metricFields = new Set(spec.engineeringHeuristics.map((h) => h.metricField));
+
+  if (spec.requiresBarTrack) {
     topics.add("bar_tracking");
     topics.add("feet_unavailable");
   }
-  if (rule.id === "bar-over-midfoot") {
+  if (metricFields.has("barMidfootOffsetFootRatio") || metricFields.has("kneeForwardOfToeFootRatio")) {
+    topics.add("foot_anchor");
+    topics.add("foot_estimated");
+  }
+  if (metricFields.has("heelLiftNorm")) {
+    topics.add("heel_collapse");
+    topics.add("heel_start");
     topics.add("foot_anchor");
     topics.add("foot_estimated");
   }
@@ -138,21 +137,11 @@ function getAllowedTopicsForRule(rule: SkillRule, rep: RepMetrics): Set<Uncertai
       topics.add("bottom_dropout");
     }
   }
-  if (rule.evaluationSpec.rejectBorderlineDepth) {
+  if (spec.rejectBorderlineDepth) {
     topics.add("depth_borderline");
     topics.add("depth_missing");
     topics.add("upper_scale_collapse");
     topics.add("bottom_dropout");
-  }
-  if (rule.id === "foot-balance-heels-flat") {
-    topics.add("heel_collapse");
-    topics.add("heel_start");
-    topics.add("foot_anchor");
-    topics.add("foot_estimated");
-  }
-  if (rule.id === "knee-forward-travel") {
-    topics.add("foot_anchor");
-    topics.add("foot_estimated");
   }
   if (req.has("ear") || req.has("nose")) {
     topics.add("head_tilt");
@@ -517,8 +506,8 @@ export function evaluateRules(
         findings.push(
           makeVideoLevelCannotAssess(
             rule,
-            "No completed squat repetitions were detected in this clip.",
-            "No completed squat repetitions were detected."
+            "No completed repetitions were detected in this clip.",
+            "No completed repetitions were detected."
           )
         );
       } else {
@@ -532,8 +521,8 @@ export function evaluateRules(
       findings.push(
         makeVideoLevelCannotAssess(
           rule,
-          "No completed squat repetitions were detected in this clip.",
-          "Ensure a full descent and ascent is captured clearly in frame."
+          "No completed repetitions were detected in this clip.",
+          "Ensure a full repetition cycle is captured clearly in frame."
         )
       );
       continue;
@@ -546,7 +535,7 @@ export function evaluateRules(
 
   const disclosures: string[] = [
     "Video decoding, pose tracking, and barbell tracking ran locally in your browser; only compact numeric rep metrics were sent to /api/analyze.",
-    "Standards are strictly grounded in the Low-Bar Back Squat reference manual (Ref pp. 1–35). Where the document states qualitative criteria without numeric cutoffs, Replens applies explicitly labeled engineering heuristics from skills/barbell-squat.json.",
+    `Standards are strictly grounded in ${skill.sourceDocument}. Where the document states qualitative criteria without numeric cutoffs, Replens applies explicitly labeled engineering heuristics from skills/${skill.skillId}.json.`,
   ];
 
   if (metrics.manualStepsUsed.includes("manual_seed_plate")) {

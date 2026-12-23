@@ -7,6 +7,21 @@ import type {
   VideoMetrics,
   VideoQualityDiagnostics,
 } from "@/lib/types";
+import {
+  SCALE_COLLAPSE_DEVIATION,
+  THIGH_COLLAPSE_DEVIATION,
+  computeBackAngleDeg,
+  computeInteriorAngleDeg,
+  computeStandingBaselines,
+  flagAnatomicalScaleCollapse,
+  medianFilter1D,
+  percentile,
+  round,
+  segLenPx,
+  toPx,
+} from "@/lib/vision/geometry";
+
+export { computeBackAngleDeg, computeInteriorAngleDeg, flagAnatomicalScaleCollapse };
 
 /**
  * Deterministic rep segmentation and side-view biomechanics calculator.
@@ -28,9 +43,6 @@ const BAR_PREFER_OBSERVED_FRACTION = 0.6; // engineering heuristic: prefer obser
 const MIN_QUALITY_OBSERVED_CORE = 0.5; // engineering heuristic: min observed hip/knee/ankle coverage for quality gate
 const MULTI_PERSON_WARNING_FRACTION = 0.1; // engineering heuristic: >10% multi-person frames flags quality warning
 const LOW_FPS_WARNING_THRESHOLD = 12; // engineering heuristic: avoid false warnings on normal half-rate 30fps (~14.8 fps) clips
-const SCALE_COLLAPSE_DEVIATION = 0.2; // engineering heuristic: >20% torso/foot deviation from standing median indicates BlazePose collapse
-const THIGH_COLLAPSE_DEVIATION = 0.25; // engineering heuristic: >25% thigh deviation (allows ~15% natural 30-deg knees-out 2D foreshortening)
-const STANDING_HIP_QUANTILE = 0.35; // engineering heuristic: top 35% highest-hip frames represent standing anatomical baseline
 
 const CORE_LANDMARKS: Array<keyof FrameData["landmarks"]> = [
   "shoulder",
@@ -52,230 +64,7 @@ export interface ComputeVideoMetricsInput {
   multiPersonFrames?: number;
   zeroPersonFrames?: number;
   manualStepsUsed?: string[];
-}
-
-interface StandingAnatomicalBaselines {
-  torsoPx: number | null;
-  thighPx: number | null;
-  footPx: number | null;
-  midfootPxX: number | null;
-  toePxX: number | null;
-}
-
-function toPx(pt: LandmarkPoint, width: number, height: number): { x: number; y: number } {
-  return { x: pt.x * width, y: pt.y * height };
-}
-
-function segLenPx(
-  a: LandmarkPoint,
-  b: LandmarkPoint,
-  width: number,
-  height: number
-): number | null {
-  if (a.status === "missing" || b.status === "missing") return null;
-  const pa = toPx(a, width, height);
-  const pb = toPx(b, width, height);
-  return Math.hypot(pa.x - pb.x, pa.y - pb.y);
-}
-
-function round(val: number, decimals = 2): number {
-  const factor = 10 ** decimals;
-  return Math.round(val * factor) / factor;
-}
-
-function median3(a: number, b: number, c: number): number {
-  if (a > b) {
-    if (b > c) return b;
-    return a > c ? c : a;
-  }
-  if (a > c) return a;
-  return b > c ? c : b;
-}
-
-function medianFilter1D(values: number[]): number[] {
-  if (values.length < 3) return values;
-  return values.map((v, i) =>
-    i === 0 || i === values.length - 1 ? v : median3(values[i - 1], v, values[i + 1])
-  );
-}
-
-function median(values: number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
-}
-
-function percentile(values: number[], p: number): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const idx = Math.max(0, Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p)));
-  return sorted[idx];
-}
-
-/** Computes standing-frame rigid-segment & stationary-foot baselines (least affected by bottom occlusion) */
-function computeStandingBaselines(
-  frames: FrameData[],
-  width: number,
-  height: number
-): StandingAnatomicalBaselines {
-  const validHipFrames = frames.filter((f) => f.landmarks.hip.status !== "missing");
-  const sortedByHipY = [...validHipFrames].sort((a, b) => a.landmarks.hip.y - b.landmarks.hip.y);
-  const standingFrames =
-    sortedByHipY.length > 0
-      ? sortedByHipY.slice(0, Math.max(3, Math.ceil(sortedByHipY.length * STANDING_HIP_QUANTILE)))
-      : frames;
-
-  const collect = (subset: FrameData[]) => {
-    const torsos: number[] = [];
-    const thighs: number[] = [];
-    const feet: number[] = [];
-    const midfeetX: number[] = [];
-    const toesX: number[] = [];
-
-    for (const f of subset) {
-      const t = segLenPx(f.landmarks.shoulder, f.landmarks.hip, width, height);
-      if (t !== null && t > 4) torsos.push(t);
-      const th = segLenPx(f.landmarks.hip, f.landmarks.knee, width, height);
-      if (th !== null && th > 4) thighs.push(th);
-      const ft = segLenPx(f.landmarks.heel, f.landmarks.footIndex, width, height);
-      if (ft !== null && ft > 4) {
-        feet.push(ft);
-        const hlX = f.landmarks.heel.x * width;
-        const tiX = f.landmarks.footIndex.x * width;
-        midfeetX.push((hlX + tiX) * 0.5);
-        toesX.push(tiX);
-      }
-    }
-    return {
-      torsoPx: median(torsos),
-      thighPx: median(thighs),
-      footPx: median(feet),
-      midfootPxX: median(midfeetX),
-      toePxX: median(toesX),
-    };
-  };
-
-  const standing = collect(standingFrames);
-  const all = collect(frames);
-
-  return {
-    torsoPx: standing.torsoPx ?? all.torsoPx,
-    thighPx: standing.thighPx ?? all.thighPx,
-    footPx: standing.footPx ?? all.footPx,
-    midfootPxX: standing.midfootPxX ?? all.midfootPxX,
-    toePxX: standing.toePxX ?? all.toePxX,
-  };
-}
-
-function downgradeCollapse(pt: LandmarkPoint): LandmarkPoint {
-  if (pt.status !== "observed") return pt;
-  return {
-    ...pt,
-    status: "estimated",
-    reason: "anatomical_scale_collapse",
-  };
-}
-
-/**
- * Pure helper that detects per-frame BlazePose anatomical scale collapse (>20% deviation in
- * torso, thigh, or foot length vs. standing median) and downgrades affected observed landmarks
- * to "estimated" (reason: "anatomical_scale_collapse") so both the overlay and VideoMetrics
- * reflect honest tracking certainty.
- */
-export function flagAnatomicalScaleCollapse(
-  frames: FrameData[],
-  width: number,
-  height: number
-): FrameData[] {
-  if (frames.length < 5) return frames;
-  const base = computeStandingBaselines(frames, width, height);
-
-  return frames.map((frame) => {
-    const lm = frame.landmarks;
-    const torso = segLenPx(lm.shoulder, lm.hip, width, height);
-    const thigh = segLenPx(lm.hip, lm.knee, width, height);
-    const foot = segLenPx(lm.heel, lm.footIndex, width, height);
-
-    const torsoBad =
-      torso !== null &&
-      base.torsoPx !== null &&
-      Math.abs(torso - base.torsoPx) / base.torsoPx > SCALE_COLLAPSE_DEVIATION;
-    const thighBad =
-      thigh !== null &&
-      base.thighPx !== null &&
-      Math.abs(thigh - base.thighPx) / base.thighPx > THIGH_COLLAPSE_DEVIATION;
-    const footBad =
-      foot !== null &&
-      base.footPx !== null &&
-      Math.abs(foot - base.footPx) / base.footPx > SCALE_COLLAPSE_DEVIATION;
-
-    if (!torsoBad && !thighBad && !footBad) return frame;
-
-    const next = { ...lm };
-    if (torsoBad) {
-      next.shoulder = downgradeCollapse(next.shoulder);
-      next.hip = downgradeCollapse(next.hip);
-    }
-    if (thighBad) {
-      next.hip = downgradeCollapse(next.hip);
-      next.knee = downgradeCollapse(next.knee);
-    }
-    if (footBad) {
-      next.heel = downgradeCollapse(next.heel);
-      next.footIndex = downgradeCollapse(next.footIndex);
-    }
-    return { ...frame, landmarks: next };
-  });
-}
-
-/**
- * Back angle relative to horizontal floor in degrees [0, 90] (Ref p. 9, Figure 2-5).
- * 90 deg = vertical torso, 45 deg = 45-degree lean, 0 deg = horizontal torso.
- */
-export function computeBackAngleDeg(
-  shoulder: LandmarkPoint,
-  hip: LandmarkPoint,
-  width: number,
-  height: number
-): number | null {
-  if (shoulder.status === "missing" || hip.status === "missing") return null;
-  const s = toPx(shoulder, width, height);
-  const h = toPx(hip, width, height);
-  const dx = Math.abs(s.x - h.x);
-  const dy = Math.abs(h.y - s.y);
-  if (dx < 1e-4 && dy < 1e-4) return null;
-  return round((Math.atan2(dy, dx) * 180) / Math.PI, 1);
-}
-
-/**
- * Interior angle in degrees [0, 180] formed at `vertex` between `a -> vertex` and `c -> vertex`.
- * Used for hip angle (shoulder-hip-knee) and knee angle (hip-knee-ankle) per Ref p. 9, Figure 2-5.
- */
-export function computeInteriorAngleDeg(
-  a: LandmarkPoint,
-  vertex: LandmarkPoint,
-  c: LandmarkPoint,
-  width: number,
-  height: number
-): number | null {
-  if (a.status === "missing" || vertex.status === "missing" || c.status === "missing") {
-    return null;
-  }
-  const pa = toPx(a, width, height);
-  const pv = toPx(vertex, width, height);
-  const pc = toPx(c, width, height);
-
-  const v1x = pa.x - pv.x;
-  const v1y = pa.y - pv.y;
-  const v2x = pc.x - pv.x;
-  const v2y = pc.y - pv.y;
-  const m1 = Math.hypot(v1x, v1y);
-  const m2 = Math.hypot(v2x, v2y);
-  if (m1 < 1e-4 || m2 < 1e-4) return null;
-
-  const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (m1 * m2)));
-  return round((Math.acos(cos) * 180) / Math.PI, 1);
+  skipScaleCollapseCheck?: boolean;
 }
 
 /**
@@ -295,11 +84,13 @@ function buildSmoothedHipY(frames: FrameData[], fpsEstimate: number): Array<numb
     let next = i + 1;
     while (next < filled.length && raw[next] === null) next += 1;
     if (prev >= 0 && next < filled.length) {
+      const prevVal = raw[prev];
+      const nextVal = raw[next];
       const gapSec = frames[next].mediaTimeSec - frames[prev].mediaTimeSec;
-      if (gapSec <= MAX_GAP_BRIDGE_SEC) {
+      if (prevVal !== null && nextVal !== null && gapSec <= MAX_GAP_BRIDGE_SEC) {
         const dt = Math.max(1e-4, gapSec);
         const t = (frames[i].mediaTimeSec - frames[prev].mediaTimeSec) / dt;
-        filled[i] = raw[prev]! + t * (raw[next]! - raw[prev]!);
+        filled[i] = prevVal + t * (nextVal - prevVal);
       }
     }
   }
@@ -314,8 +105,9 @@ function buildSmoothedHipY(frames: FrameData[], fpsEstimate: number): Array<numb
     let sum = 0;
     let count = 0;
     for (let j = Math.max(0, i - half); j <= Math.min(filled.length - 1, i + half); j += 1) {
-      if (filled[j] !== null) {
-        sum += filled[j]!;
+      const sample = filled[j];
+      if (sample !== null) {
+        sum += sample;
         count += 1;
       }
     }
@@ -337,7 +129,8 @@ function segmentReps(
   const validY = smoothedHipY.filter((v): v is number => v !== null);
   if (validY.length < 5) return [];
 
-  const standingY = percentile(validY, 0.2)!;
+  const standingY = percentile(validY, 0.2);
+  if (standingY === null) return [];
   const minDrop = Math.max(0.04, thighLenNormY * MIN_REP_DESCENT_THIGH_RATIO);
 
   const candidates: number[] = [];
@@ -350,7 +143,9 @@ function segmentReps(
     while (nextIdx < smoothedHipY.length && smoothedHipY[nextIdx] === null) nextIdx += 1;
     if (prevIdx < 0 || nextIdx >= smoothedHipY.length) continue;
 
-    if (curr >= smoothedHipY[prevIdx]! && curr >= smoothedHipY[nextIdx]! && curr - standingY >= minDrop) {
+    const prevVal = smoothedHipY[prevIdx];
+    const nextVal = smoothedHipY[nextIdx];
+    if (prevVal !== null && nextVal !== null && curr >= prevVal && curr >= nextVal && curr - standingY >= minDrop) {
       candidates.push(i);
     }
   }
@@ -375,7 +170,8 @@ function segmentReps(
   const reps: RepRange[] = [];
   for (let r = 0; r < mergedBottoms.length; r += 1) {
     const roughBottomIdx = mergedBottoms[r];
-    const bottomY = smoothedHipY[roughBottomIdx]!;
+    const bottomY = smoothedHipY[roughBottomIdx];
+    if (bottomY === null) continue;
     const dropAmp = bottomY - standingY;
     const recoveryCutoffY = standingY + dropAmp * STANDING_RECOVERY_FRACTION;
 
@@ -545,10 +341,13 @@ export function computeVideoMetrics(input: ComputeVideoMetricsInput): VideoMetri
     multiPersonFrames = 0,
     zeroPersonFrames = 0,
     manualStepsUsed = [],
+    skipScaleCollapseCheck = false,
   } = input;
 
-  // Apply anatomical scale-collapse check so metrics stay honest even if caller didn't pre-run it
-  const frames = flagAnatomicalScaleCollapse(rawFrames, width, height);
+  // Apply anatomical scale-collapse check unless caller already pre-ran it on frames
+  const frames = skipScaleCollapseCheck
+    ? rawFrames
+    : flagAnatomicalScaleCollapse(rawFrames, width, height);
 
   const getBar = (idx: number): BarTrackPoint =>
     barTrack?.[idx] ?? frames[idx]?.bar ?? {

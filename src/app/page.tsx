@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnnotatedPlayer } from "@/components/AnnotatedPlayer";
 import { ReportPanel } from "@/components/ReportPanel";
+import { UnsuitableGateCard } from "@/components/UnsuitableGateCard";
 import { VideoUploader } from "@/components/VideoUploader";
-import { computeDetectMotionSignals } from "@/lib/eval/detectSuitability";
 import type {
   AnalyzeApiResponse,
   AnalyzeTelemetry,
@@ -14,21 +14,27 @@ import type {
   VideoMetrics,
 } from "@/lib/types";
 import { trackBarbell, type ManualPlateSeed } from "@/lib/vision/barTracker";
+import { computeDetectMotionSignals, flagAnatomicalScaleCollapse } from "@/lib/vision/geometry";
 import { applyPlateOcclusion } from "@/lib/vision/occlusion";
 import {
   trackVideoPose,
   type PoseTrackingProgress,
   type PoseTrackingResult,
 } from "@/lib/vision/poseTracker";
-import { computeVideoMetrics, flagAnatomicalScaleCollapse } from "@/lib/vision/repSegmenter";
+import { computeVideoMetrics } from "@/lib/vision/repSegmenter";
+
+// Single v1 exercise config seam — future multi-exercise selector only changes this tuple
+const ACTIVE_EXERCISE = {
+  skillId: "barbell-squat",
+  badgeLabel: "Barbell Squat · Side View",
+  uploadLabel: "side-view squat",
+} as const;
 
 function computeRuleEditDiff(
   previous: AssessmentReport,
   current: AssessmentReport
 ): RuleEditDiff {
-  const prevMap = new Map(
-    previous.findings.map((f) => [`${f.repNumber}:${f.ruleId}`, f])
-  );
+  const prevMap = new Map(previous.findings.map((f) => [`${f.repNumber}:${f.ruleId}`, f]));
   const changedFindings: RuleEditDiff["changedFindings"] = [];
 
   for (const nextF of current.findings) {
@@ -64,12 +70,13 @@ export default function HomePage() {
   const [error, setError] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
 
-  // Slice 4: Privacy-first suitability gatekeeper state
+  // Suitability gatekeeper state (/api/detect)
   const [gatekeeper, setGatekeeper] = useState<GatekeeperResult | null>(null);
+  const [detectFallbackNote, setDetectFallbackNote] = useState<string | null>(null);
   const [isCheckingSuitability, setIsCheckingSuitability] = useState(false);
   const [inspectUnsuitable, setInspectUnsuitable] = useState(false);
 
-  // Slice 3: Server-side document-grounded assessment state
+  // Document-grounded assessment state (/api/analyze)
   const [report, setReport] = useState<AssessmentReport | null>(null);
   const [telemetry, setTelemetry] = useState<AnalyzeTelemetry | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -130,6 +137,7 @@ export default function HomePage() {
     setRawTracking(null);
     setManualSeed(undefined);
     setGatekeeper(null);
+    setDetectFallbackNote(null);
     setInspectUnsuitable(false);
     setReport(null);
     setTelemetry(null);
@@ -155,7 +163,7 @@ export default function HomePage() {
     }
   };
 
-  // Deterministic Slice 2 pipeline: bar tracking -> plate occlusion downgrade -> VideoMetrics
+  // Deterministic vision pipeline: bar tracking -> plate occlusion -> scale-collapse check -> VideoMetrics
   // Recomputes in <30ms from cached thumbnails if user clicks 1-click plate seed or resets to auto.
   const analysis = useMemo(() => {
     if (!rawTracking) return null;
@@ -179,6 +187,7 @@ export default function HomePage() {
       multiPersonFrames: rawTracking.multiPersonFrames,
       zeroPersonFrames: rawTracking.zeroPersonFrames,
       manualStepsUsed: barTracking.manualSeedUsed ? ["manual_seed_plate"] : [],
+      skipScaleCollapseCheck: true, // already ran on `frames` above
     });
     const motionSignals = computeDetectMotionSignals(
       frames,
@@ -191,10 +200,7 @@ export default function HomePage() {
   }, [rawTracking, manualSeed, videoId]);
 
   const runServerAnalysis = useCallback(
-    async (
-      metrics: VideoMetrics,
-      options: { isRerun: boolean; overrideJson?: string }
-    ) => {
+    async (metrics: VideoMetrics, options: { isRerun: boolean; overrideJson?: string }) => {
       analyzeAbortRef.current?.abort();
       const controller = new AbortController();
       analyzeAbortRef.current = controller;
@@ -217,13 +223,12 @@ export default function HomePage() {
           signal: controller.signal,
           body: JSON.stringify({
             metrics,
+            skillId: ACTIVE_EXERCISE.skillId,
             ...(options.overrideJson ? { skillOverride: options.overrideJson } : {}),
           }),
         });
 
-        const data = (await res.json()) as Partial<AnalyzeApiResponse> & {
-          message?: string;
-        };
+        const data = (await res.json()) as Partial<AnalyzeApiResponse> & { message?: string };
 
         if (!res.ok || !data.report || !data.telemetry) {
           throw new Error(data.message ?? `Analysis failed (HTTP ${res.status}).`);
@@ -245,7 +250,7 @@ export default function HomePage() {
             );
           } else {
             setRerunNotice(
-              `Re-ran on cached VideoMetrics (skill hash ${diff.currentSkillHash} unchanged). Edit skills/barbell-squat.json and re-run to see a live status diff.`
+              `Re-ran on cached VideoMetrics (skill hash ${diff.currentSkillHash} unchanged). Edit skills/${ACTIVE_EXERCISE.skillId}.json and re-run to see a live status diff.`
             );
           }
         }
@@ -264,7 +269,7 @@ export default function HomePage() {
     []
   );
 
-  // Slice 4 gate: run privacy-first /api/detect first; only auto-run /api/analyze if suitable
+  // Privacy-first suitability gate: run /api/detect first; only auto-run /api/analyze if suitable
   useEffect(() => {
     if (!analysis) return;
 
@@ -275,6 +280,7 @@ export default function HomePage() {
 
     setIsCheckingSuitability(true);
     setGatekeeper(null);
+    setDetectFallbackNote(null);
     setInspectUnsuitable(false);
 
     void (async () => {
@@ -289,7 +295,7 @@ export default function HomePage() {
             motionSignals: analysis.motionSignals,
           }),
         });
-        if (!res.ok) throw new Error(`Suitability check failed (HTTP ${res.status}).`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const detected = (await res.json()) as GatekeeperResult;
         if (controller.signal.aborted) return;
 
@@ -302,7 +308,7 @@ export default function HomePage() {
             overrideJson: skillOverrideRef.current,
           });
         } else {
-          // Skip LLM cost & misleading squat scores on unsuitable clips
+          // Skip LLM cost & misleading form grades on unsuitable clips
           setReport(null);
           setTelemetry(null);
           setAnalyzeError(null);
@@ -310,12 +316,13 @@ export default function HomePage() {
       } catch (err) {
         if (controller.signal.aborted) return;
         setIsCheckingSuitability(false);
-        // If /api/detect itself failed transiently, fall back cleanly to running /api/analyze
+        setDetectFallbackNote(
+          `Suitability pre-check unavailable (${err instanceof Error ? err.message : "network error"}); proceeding directly to form grading.`
+        );
         void runServerAnalysis(analysis.metrics, {
           isRerun: false,
           overrideJson: skillOverrideRef.current,
         });
-        void err;
       }
     })();
 
@@ -369,7 +376,9 @@ export default function HomePage() {
   }, [report]);
 
   const isUnsuitable = gatekeeper?.suitability === "unsuitable";
-  const showPlayer = Boolean(videoUrl && rawTracking && analysis && (!isUnsuitable || inspectUnsuitable));
+  const showPlayer = Boolean(
+    videoUrl && rawTracking && analysis && (!isUnsuitable || inspectUnsuitable)
+  );
   const showReport = Boolean(
     videoUrl &&
       rawTracking &&
@@ -384,12 +393,12 @@ export default function HomePage() {
         <div className="flex items-center justify-between">
           <h1 className="text-2xl font-semibold tracking-tight text-zinc-50">Replens</h1>
           <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 text-[11px] text-zinc-400">
-            Barbell Squat · Side View
+            {ACTIVE_EXERCISE.badgeLabel}
           </span>
         </div>
         <p className="text-sm text-zinc-400">
-          Upload a side-view squat clip to track landmarks, barbell path, reps, and document-grounded
-          form feedback locally in your browser.
+          Upload a {ACTIVE_EXERCISE.uploadLabel} clip to track landmarks, barbell path, reps, and
+          document-grounded form feedback locally in your browser.
         </p>
       </header>
 
@@ -399,74 +408,29 @@ export default function HomePage() {
           progress={progress}
           error={error}
           isProcessing={isProcessing}
+          exerciseLabel={ACTIVE_EXERCISE.uploadLabel}
         />
 
-        {/* Unsuitable video gatekeeper rejection card (skips misleading grading & LLM cost) */}
-        {isUnsuitable && gatekeeper && (
-          <section
-            role="alert"
-            className="rounded-xl border border-rose-500/40 bg-rose-950/25 p-5 space-y-4"
-          >
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="space-y-1">
-                <span className="inline-block rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-medium text-rose-200">
-                  Not suitable for side-view squat grading
-                </span>
-                <h2 className="text-base font-semibold text-zinc-100">
-                  We skipped automated form grading so we don&apos;t guess on this video
-                </h2>
-              </div>
-              <span className="font-mono text-[11px] text-zinc-400">
-                View: {gatekeeper.cameraView} · Reps detected: {gatekeeper.signals.repCount}
-              </span>
-            </div>
+        {detectFallbackNote && (
+          <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-xs text-zinc-400">
+            {detectFallbackNote}
+          </div>
+        )}
 
-            <div className="space-y-1.5 text-sm text-rose-100/90">
-              <p className="text-xs font-medium uppercase tracking-wider text-rose-300/80">
-                Why this clip was flagged
-              </p>
-              <ul className="list-disc space-y-1 pl-5 text-xs leading-relaxed">
-                {gatekeeper.reasons.map((r, i) => (
-                  <li key={i}>{r}</li>
-                ))}
-              </ul>
-            </div>
-
-            {gatekeeper.guidance.length > 0 && (
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3.5 space-y-1.5 text-xs text-zinc-300">
-                <p className="font-medium text-zinc-100">What to adjust when re-recording</p>
-                <ul className="list-disc space-y-1 pl-4">
-                  {gatekeeper.guidance.map((g, i) => (
-                    <li key={i}>{g}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setInspectUnsuitable((v) => !v)}
-                className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500"
-              >
-                {inspectUnsuitable ? "Hide raw tracking overlay" : "Inspect tracking anyway"}
-              </button>
-              {inspectUnsuitable && !report && !isAnalyzing && analysis && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void runServerAnalysis(analysis.metrics, {
-                      isRerun: false,
-                      overrideJson: skillOverrideRef.current,
-                    })
-                  }
-                  className="rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-400 transition hover:border-zinc-600 hover:text-zinc-200"
-                >
-                  Run rule report anyway
-                </button>
-              )}
-            </div>
-          </section>
+        {isUnsuitable && gatekeeper && analysis && (
+          <UnsuitableGateCard
+            gatekeeper={gatekeeper}
+            exerciseLabel={ACTIVE_EXERCISE.uploadLabel}
+            inspectUnsuitable={inspectUnsuitable}
+            canRunOverrideReport={!report && !isAnalyzing}
+            onToggleInspect={() => setInspectUnsuitable((v) => !v)}
+            onRunOverrideReport={() =>
+              void runServerAnalysis(analysis.metrics, {
+                isRerun: false,
+                overrideJson: skillOverrideRef.current,
+              })
+            }
+          />
         )}
 
         {showPlayer && videoUrl && rawTracking && analysis && (
@@ -492,7 +456,6 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* Suitable with warnings banner above report */}
         {gatekeeper?.suitability === "suitable_with_warnings" && gatekeeper.warnings.length > 0 && (
           <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 space-y-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -514,6 +477,7 @@ export default function HomePage() {
 
         {showReport && (
           <ReportPanel
+            skillId={ACTIVE_EXERCISE.skillId}
             report={report}
             telemetry={telemetry}
             isAnalyzing={isAnalyzing}

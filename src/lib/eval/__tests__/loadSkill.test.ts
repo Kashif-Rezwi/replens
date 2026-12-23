@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   formatSkillCitation,
   loadSkillFromDisk,
+  resolveSkillFilePath,
   validateSkillOverride,
 } from "@/lib/eval/loadSkill";
 
@@ -79,5 +80,13 @@ describe("loadSkill", () => {
     invalid.rules[0].citations[0].refPage = 38; // Combined PDF page instead of Ref page
 
     expect(() => validateSkillOverride(invalid)).toThrow();
+  });
+
+  it("blocks path traversal and malformed skillId values in resolveSkillFilePath", () => {
+    expect(resolveSkillFilePath("barbell-squat")).toMatch(/skills\/barbell-squat\.json$/);
+    expect(resolveSkillFilePath("deadlift")).toMatch(/skills\/deadlift\.json$/);
+    expect(() => resolveSkillFilePath("../package")).toThrow(/Invalid skillId/);
+    expect(() => resolveSkillFilePath("nested/squat")).toThrow(/Invalid skillId/);
+    expect(() => resolveSkillFilePath("Barbell_Squat")).toThrow(/Invalid skillId/);
   });
 });

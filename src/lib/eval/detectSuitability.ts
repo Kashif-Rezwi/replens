@@ -1,14 +1,9 @@
-import type {
-  DetectMotionSignals,
-  FrameData,
-  GatekeeperResult,
-  VideoMetrics,
-} from "@/lib/types";
+import type { DetectMotionSignals, GatekeeperResult, VideoMetrics } from "@/lib/types";
 
 /**
  * Deterministic, privacy-first suitability gate thresholds.
  * NOTE: Every constant below is an engineering heuristic for video-quality gating,
- * NOT a barbell-squat form rule from the reference PDF.
+ * NOT a form rule from any exercise reference manual.
  */
 const MIN_SIDE_VIEW_RATIO = 0.5; // engineering heuristic
 const MAX_FRONTAL_VIEW_RATIO = 0.45; // engineering heuristic: >45% frontal shoulder/hip spread -> front/rear view
@@ -16,94 +11,31 @@ const OBLIQUE_FRONTAL_VIEW_RATIO = 0.25; // engineering heuristic: 25-45% spread
 const MIN_CORE_COVERAGE = 0.35; // engineering heuristic: hip/knee observed coverage floor
 const MIN_FEET_VISIBLE_FOR_SUITABLE = 0.35; // engineering heuristic: below 35% feet visible -> unsuitable
 const FEET_WARNING_THRESHOLD = 0.75; // engineering heuristic: 35-75% feet visible -> warning
-const MIN_HIP_ROM_FOR_SQUAT_THIGH_RATIO = 0.3; // engineering heuristic: minimal vertical hip travel -> non-squat/standing clip
 const LOW_FPS_WARNING = 12; // engineering heuristic
 const PLATE_OCCLUSION_WARNING = 0.3; // engineering heuristic
 const HEAD_CROPPED_WARNING = 0.25; // engineering heuristic
 
-function round(n: number, digits = 3): number {
-  const f = 10 ** digits;
-  return Math.round(n * f) / f;
+export interface ExerciseGateProfile {
+  exerciseId: string;
+  exerciseLabel: string;
+  minHipRomThighRatio: number; // engineering heuristic: minimum vertical hip travel to confirm active movement
 }
 
-/**
- * Computes compact, privacy-preserving motion & framing signals from browser FrameData[]
- * (zero pixels or video frames leave the device).
- */
-export function computeDetectMotionSignals(
-  frames: FrameData[],
-  width: number,
-  height: number,
-  frontalViewRatio: number
-): DetectMotionSignals {
-  if (frames.length === 0) {
-    return {
-      frontalViewRatio: 0,
-      hipVerticalRomThighRatio: 0,
-      headCroppedFraction: 0,
-      feetCroppedFraction: 1,
-    };
-  }
-
-  const thighLengthsPx: number[] = [];
-  const hipYsPx: number[] = [];
-  let headCropped = 0;
-  let feetCropped = 0;
-
-  for (const f of frames) {
-    const { hip, knee, heel, footIndex, ear, nose } = f.landmarks;
-    if (hip.status !== "missing") {
-      hipYsPx.push(hip.y * height);
-    }
-    if (hip.status !== "missing" && knee.status !== "missing") {
-      thighLengthsPx.push(Math.hypot((hip.x - knee.x) * width, (hip.y - knee.y) * height));
-    }
-    const headOut =
-      (nose.status === "missing" && ear.status === "missing") ||
-      nose.reason === "out_of_frame" ||
-      ear.reason === "out_of_frame" ||
-      (nose.status !== "missing" && nose.y < 0.03);
-    if (headOut) headCropped += 1;
-
-    const feetOut =
-      heel.status === "missing" ||
-      footIndex.status === "missing" ||
-      heel.reason === "out_of_frame" ||
-      footIndex.reason === "out_of_frame";
-    if (feetOut) feetCropped += 1;
-  }
-
-  let medianThighPx = height * 0.2;
-  if (thighLengthsPx.length > 0) {
-    const sorted = [...thighLengthsPx].sort((a, b) => a - b);
-    medianThighPx = Math.max(12, sorted[Math.floor(sorted.length / 2)]);
-  }
-
-  let hipVerticalRomThighRatio = 0;
-  if (hipYsPx.length >= 2) {
-    const sortedY = [...hipYsPx].sort((a, b) => a - b);
-    // Use 5th-to-95th percentile vertical hip span to reject isolated 1-frame landmark glitches
-    const p05 = sortedY[Math.floor((sortedY.length - 1) * 0.05)];
-    const p95 = sortedY[Math.floor((sortedY.length - 1) * 0.95)];
-    hipVerticalRomThighRatio = round(Math.max(0, (p95 - p05) / medianThighPx), 2);
-  }
-
-  return {
-    frontalViewRatio: round(Math.max(0, Math.min(1, frontalViewRatio)), 3),
-    hipVerticalRomThighRatio,
-    headCroppedFraction: round(headCropped / frames.length, 3),
-    feetCroppedFraction: round(feetCropped / frames.length, 3),
-  };
-}
+export const DEFAULT_EXERCISE_GATE_PROFILE: ExerciseGateProfile = {
+  exerciseId: "barbell-squat",
+  exerciseLabel: "barbell squat",
+  minHipRomThighRatio: 0.3, // engineering heuristic: minimal vertical hip travel -> non-squat/standing clip
+};
 
 /**
- * Pure deterministic exercise & view suitability gatekeeper.
- * Blocks misleading squat pass/fail grading on front-view, multi-person, non-squat, or severely
- * cropped clips, while surfacing transparent warnings on degraded-but-usable side-view squats.
+ * Pure deterministic exercise & view suitability gatekeeper (server-only).
+ * Blocks misleading form grading on front-view, multi-person, non-movement, or severely
+ * cropped clips, while surfacing transparent warnings on degraded-but-usable side-view videos.
  */
 export function evaluateSuitability(
   metrics: VideoMetrics,
-  motionSignals?: Partial<DetectMotionSignals>
+  motionSignals?: Partial<DetectMotionSignals>,
+  profile: ExerciseGateProfile = DEFAULT_EXERCISE_GATE_PROFILE
 ): GatekeeperResult {
   const { quality, reps, fpsEstimate, manualStepsUsed } = metrics;
   const frontalViewRatio = motionSignals?.frontalViewRatio ?? 0;
@@ -161,7 +93,7 @@ export function evaluateSuitability(
       `Camera appears to be facing the front or rear (${Math.round(frontalViewRatio * 100)}% of frames show wide frontal shoulder/hip spread) rather than a side profile.`
     );
     guidance.push(
-      "Move the camera ~90° to the side (hip height) so your profile, bar path, and hip-to-knee depth plane are clearly visible."
+      "Move the camera ~90° to the side (hip height) so your profile, bar path, and body angles are clearly visible."
     );
   } else if (quality.sideViewRatio < MIN_SIDE_VIEW_RATIO) {
     cameraView = "unclear";
@@ -199,31 +131,28 @@ export function evaluateSuitability(
     );
   }
 
-  // 5. Rep / movement detection (catch non-squat or standing-only videos)
-  let exercise: GatekeeperResult["exercise"] = "barbell-squat";
+  // 5. Rep / movement detection (catch non-target or standing-only videos)
   if (reps.length === 0) {
-    if (hipVerticalRomThighRatio < MIN_HIP_ROM_FOR_SQUAT_THIGH_RATIO) {
-      exercise = "other";
+    if (hipVerticalRomThighRatio < profile.minHipRomThighRatio) {
       reasons.push(
-        `No squatting movement was detected (vertical hip travel was only ${hipVerticalRomThighRatio.toFixed(2)}× thigh length). This clip appears to be a non-squat exercise, walkout only, or standing clip.`
+        `No ${profile.exerciseLabel} movement was detected (vertical hip travel was only ${hipVerticalRomThighRatio.toFixed(2)}× thigh length). This clip appears to be a different exercise, walkout only, or standing clip.`
       );
       guidance.push(
-        "Upload a side-view barbell squat clip containing at least one full descent and ascent back to standing."
+        `Upload a side-view ${profile.exerciseLabel} clip containing at least one complete repetition.`
       );
     } else {
-      exercise = "other";
       reasons.push(
-        "No completed squat repetition (full descent and return to standing) could be segmented in this video."
+        `No completed ${profile.exerciseLabel} repetition (full cycle returning to start) could be segmented in this video.`
       );
       guidance.push(
-        "Ensure the video includes the full rep from standing, through the bottom, and back to standing without cutting off mid-rep."
+        "Ensure the video includes at least one full repetition from start through bottom and back to finish without cutting off mid-rep."
       );
     }
   }
 
   if (reasons.length > 0) {
     return {
-      exercise: quality.personCountMode > 1 || reps.length === 0 ? "other" : exercise,
+      exercise: quality.personCountMode > 1 || reps.length === 0 ? "other" : profile.exerciseId,
       supported: false,
       cameraView,
       suitability: "unsuitable",
@@ -234,10 +163,10 @@ export function evaluateSuitability(
     };
   }
 
-  // 6. Usable side-view squat — gather honest non-blocking quality warnings
+  // 6. Usable side-view set — gather honest non-blocking quality warnings
   if (quality.plateOccludedShoulderFraction >= PLATE_OCCLUSION_WARNING) {
     warnings.push(
-      `Weight plate covers the near-side shoulder in ${Math.round(quality.plateOccludedShoulderFraction * 100)}% of frames — torso back-angle and hip-drive checks will be marked Cannot assess rather than guessed.`
+      `Weight plate covers the near-side shoulder in ${Math.round(quality.plateOccludedShoulderFraction * 100)}% of frames — upper-body angle checks will be marked Cannot assess rather than guessed.`
     );
   }
 
@@ -255,7 +184,7 @@ export function evaluateSuitability(
 
   if (headCroppedFraction > HEAD_CROPPED_WARNING) {
     warnings.push(
-      "Head and face moved near or outside the top of the frame — eye-gaze and cervical checks may return Cannot assess."
+      "Head and face moved near or outside the top of the frame — head/neck alignment checks may return Cannot assess."
     );
   }
 
@@ -273,19 +202,18 @@ export function evaluateSuitability(
 
   if (reps.every((r) => r.depthBorderline)) {
     warnings.push(
-      "Bottom-frame landmarks were borderline near parallel or compressed under occlusion — squat depth will be marked Cannot assess for manual visual verification."
+      "Bottom-frame landmarks were borderline or compressed under occlusion — depth checks will be marked Cannot assess for manual visual verification."
     );
   }
 
+  const repLabel = `${reps.length} ${reps.length === 1 ? "rep" : "reps"}`;
   if (warnings.length > 0) {
     return {
-      exercise: "barbell-squat",
+      exercise: profile.exerciseId,
       supported: true,
       cameraView,
       suitability: "suitable_with_warnings",
-      reasons: [
-        `Side-view barbell squat detected (${reps.length} ${reps.length === 1 ? "rep" : "reps"}), with tracking caveats noted below.`,
-      ],
+      reasons: [`Side-view ${profile.exerciseLabel} detected (${repLabel}), with tracking caveats noted below.`],
       warnings,
       guidance: [],
       signals,
@@ -293,13 +221,11 @@ export function evaluateSuitability(
   }
 
   return {
-    exercise: "barbell-squat",
+    exercise: profile.exerciseId,
     supported: true,
     cameraView,
     suitability: "suitable",
-    reasons: [
-      `Clean side-view barbell squat detected (${reps.length} ${reps.length === 1 ? "rep" : "reps"}).`,
-    ],
+    reasons: [`Clean side-view ${profile.exerciseLabel} detected (${repLabel}).`],
     warnings: [],
     guidance: [],
     signals,

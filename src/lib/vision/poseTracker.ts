@@ -87,19 +87,12 @@ export interface PoseTrackingResult {
   width: number;
   height: number;
   fpsEstimate: number;
-  timingMethod: "stepped_seek" | "requestVideoFrameCallback" | "seeked_fallback";
+  timingMethod: "stepped_seek";
   personDetectedFrames: number;
   multiPersonFrames: number;
   zeroPersonFrames: number;
   frontalViewRatio: number; // [0, 1] fraction of valid frames whose shoulder/hip horizontal spread looks front/rear rather than side profile
 }
-
-type VideoWithRVFC = HTMLVideoElement & {
-  requestVideoFrameCallback?: (
-    callback: (now: DOMHighResTimeStamp, metadata: VideoFrameCallbackMetadata) => void
-  ) => number;
-  cancelVideoFrameCallback?: (handle: number) => void;
-};
 
 type WasmFileset = Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>;
 
@@ -483,6 +476,49 @@ function seekTo(video: HTMLVideoElement, timeSec: number, signal?: AbortSignal):
 }
 
 /**
+ * Computes frontal/rear camera angle fraction from raw 33-landmark bilateral shoulder & hip spread.
+ * In a true side profile, left/right shoulders & hips overlap horizontally; in front/rear views,
+ * horizontal shoulder spread exceeds ~0.58× torso height or hip spread exceeds ~0.45× torso height.
+ */
+function computeFrontalViewRatio(
+  rawPoses: Array<NormalizedLandmark[] | null>,
+  width: number,
+  height: number
+): number {
+  const FRONTAL_SHOULDER_SPREAD_RATIO = 0.58; // engineering heuristic
+  const FRONTAL_HIP_SPREAD_RATIO = 0.45; // engineering heuristic
+
+  let checked = 0;
+  let frontal = 0;
+  for (const p of rawPoses) {
+    if (!p) continue;
+    const lSh = p[LM.LEFT_SHOULDER];
+    const rSh = p[LM.RIGHT_SHOULDER];
+    const lHip = p[LM.LEFT_HIP];
+    const rHip = p[LM.RIGHT_HIP];
+    if (!lSh || !rSh || !lHip || !rHip) continue;
+
+    const avgShX = (lSh.x + rSh.x) * 0.5;
+    const avgShY = (lSh.y + rSh.y) * 0.5;
+    const avgHipX = (lHip.x + rHip.x) * 0.5;
+    const avgHipY = (lHip.y + rHip.y) * 0.5;
+    const torsoPx = Math.hypot((avgShX - avgHipX) * width, (avgShY - avgHipY) * height);
+    if (torsoPx < 20) continue;
+
+    checked += 1;
+    const shSpreadPx = Math.abs(lSh.x - rSh.x) * width;
+    const hipSpreadPx = Math.abs(lHip.x - rHip.x) * width;
+    if (
+      shSpreadPx / torsoPx > FRONTAL_SHOULDER_SPREAD_RATIO ||
+      hipSpreadPx / torsoPx > FRONTAL_HIP_SPREAD_RATIO
+    ) {
+      frontal += 1;
+    }
+  }
+  return checked > 0 ? Number((frontal / checked).toFixed(3)) : 0;
+}
+
+/**
  * Extracts per-frame side-view landmarks in the browser using MediaPipe Pose Landmarker (Heavy).
  * - Warms up both VIDEO and IMAGE WebGL shaders before capture starts.
  * - Uses deterministic paused stepped-seek sampling so heavy inference can never race playback
@@ -497,7 +533,7 @@ export async function trackVideoPose(
 ): Promise<PoseTrackingResult> {
   onProgress({ stage: "loading_video", percent: 5 });
 
-  const video = document.createElement("video") as VideoWithRVFC;
+  const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
   video.preload = "auto";
@@ -574,12 +610,13 @@ export async function trackVideoPose(
       return { width: thumbW, height: thumbH, data: gray };
     };
 
+    const activeVideoLandmarker = videoLandmarker;
     const processCurrentFrame = (mediaTimeSec: number) => {
       const rawTs = Math.round(mediaTimeSec * 1000) + 1;
       const tsMs = Math.max(lastTimestampMs + 1, rawTs);
       lastTimestampMs = tsMs;
 
-      let poses = videoLandmarker!.detectForVideo(video, tsMs).landmarks ?? [];
+      let poses = activeVideoLandmarker.detectForVideo(video, tsMs).landmarks ?? [];
 
       // Targeted single-frame IMAGE-mode retry ONLY on isolated 0-pose dropouts after a valid frame
       if (
@@ -655,46 +692,12 @@ export async function trackVideoPose(
     }
 
     // Pass 2: Build FrameData[] with video-wide locked near-side & majority facing backfill
-    const lockedSide = lockVideoSide(rawRecords.map((r) => r.pose));
+    const rawPoses = rawRecords.map((r) => r.pose);
+    const lockedSide = lockVideoSide(rawPoses);
     const frames = rawRecords.map((rec, i) =>
       buildFrameFromPose(i, rec.mediaTimeSec, rec.pose, lockedSide)
     );
-
-    // Compute frontal/rear view geometry ratio from raw 33-landmark bilateral shoulder & hip spread
-    // Engineering heuristics: in true side view, left/right shoulders & hips overlap horizontally;
-    // in front/rear view, horizontal shoulder spread exceeds ~0.58x torso height or hip spread > ~0.45x.
-    const FRONTAL_SHOULDER_SPREAD_RATIO = 0.58; // engineering heuristic
-    const FRONTAL_HIP_SPREAD_RATIO = 0.45; // engineering heuristic
-    let geometryCheckedFrames = 0;
-    let frontalGeometryFrames = 0;
-    for (const rec of rawRecords) {
-      const p = rec.pose;
-      if (!p) continue;
-      const lSh = p[LM.LEFT_SHOULDER];
-      const rSh = p[LM.RIGHT_SHOULDER];
-      const lHip = p[LM.LEFT_HIP];
-      const rHip = p[LM.RIGHT_HIP];
-      if (!lSh || !rSh || !lHip || !rHip) continue;
-      const avgShX = (lSh.x + rSh.x) * 0.5;
-      const avgShY = (lSh.y + rSh.y) * 0.5;
-      const avgHipX = (lHip.x + rHip.x) * 0.5;
-      const avgHipY = (lHip.y + rHip.y) * 0.5;
-      const torsoPx = Math.hypot((avgShX - avgHipX) * width, (avgShY - avgHipY) * height);
-      if (torsoPx < 20) continue;
-      geometryCheckedFrames += 1;
-      const shSpreadPx = Math.abs(lSh.x - rSh.x) * width;
-      const hipSpreadPx = Math.abs(lHip.x - rHip.x) * width;
-      if (
-        shSpreadPx / torsoPx > FRONTAL_SHOULDER_SPREAD_RATIO ||
-        hipSpreadPx / torsoPx > FRONTAL_HIP_SPREAD_RATIO
-      ) {
-        frontalGeometryFrames += 1;
-      }
-    }
-    const frontalViewRatio =
-      geometryCheckedFrames > 0
-        ? Number((frontalGeometryFrames / geometryCheckedFrames).toFixed(3))
-        : 0;
+    const frontalViewRatio = computeFrontalViewRatio(rawPoses, width, height);
 
     let leftVotes = 0;
     let rightVotes = 0;

@@ -1,129 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { VideoMetrics } from "@/lib/types";
 import { evaluateRules } from "@/lib/eval/evaluateRules";
 import { loadSkillFromDisk } from "@/lib/eval/loadSkill";
-
-/**
- * Realistic fixture matching our actual verified 2-rep common-sample capture
- * (`Back Squat (side view).mp4`, 608x1080 portrait, 7.918 s, 120 frames @ 15.2 fps):
- * Uses exact uncertainty wording emitted by `repSegmenter.ts` so per-rule filtering is tested faithfully.
- */
-function buildCommonSampleMetrics(): VideoMetrics {
-  return {
-    videoId: "vid-common-sample",
-    durationSec: 7.918,
-    width: 608,
-    height: 1080,
-    fpsEstimate: 15.2,
-    frameCount: 120,
-    manualStepsUsed: [],
-    quality: {
-      personCountMode: 1,
-      sideViewRatio: 0.98,
-      observedCoverage: {
-        shoulder: 0,
-        hip: 0.9,
-        knee: 0.92,
-        ankle: 0.88,
-        heel: 0.85,
-        footIndex: 0.85,
-        ear: 0.1,
-        nose: 0.1,
-      },
-      plateOccludedShoulderFraction: 1.0,
-      feetVisibleFraction: 0.95,
-      framingIssues: [],
-      passesQualityGate: true,
-    },
-    reps: [
-      {
-        repNumber: 1,
-        startFrame: 9,
-        bottomFrame: 29,
-        endFrame: 50,
-        startTimeSec: 0.6,
-        bottomTimeSec: 1.933,
-        endTimeSec: 3.333,
-        depthDeltaNorm: -0.276,
-        depthBorderline: true,
-        backAngleStartDeg: 81.2,
-        backAngleBottomDeg: 73.6,
-        backAngleAscentDeg: 74.0,
-        hipAngleBottomDeg: 78.5,
-        kneeAngleBottomDeg: 68.1,
-        backAngleAscentDeltaDeg: 0.4,
-        bottomDwellSec: 0.2,
-        barVerticalDisplacementNorm: 0.284,
-        barHorizontalDriftFootRatio: 0.35,
-        barMidfootOffsetFootRatio: 0.25,
-        kneeForwardOfToeFootRatio: 0.38,
-        heelLiftNorm: null,
-        headTiltDeg: null,
-        bottomLandmarkStatuses: {
-          shoulder: "estimated",
-          hip: "estimated",
-          knee: "estimated",
-          ankle: "estimated",
-          heel: "observed",
-          footIndex: "observed",
-          ear: "estimated",
-          nose: "estimated",
-        },
-        barTrackStatus: "observed",
-        uncertainties: [
-          "Shoulder landmark at bottom was estimated (occluded_by_plate) — back and hip angles are approximate.",
-          "Shoulder landmark was estimated at rep start or early ascent — back-angle ascent delta is approximate.",
-          "Anatomical scale collapse detected at bottom (>20% torso/thigh length deviation from standing baseline) — depth and bottom angles cannot be reliably assessed.",
-          "Lower-body scale collapse (>20% foot/thigh deviation) at bottom — heel lift omitted.",
-          "Ear or nose landmark was not observed at bottom (occluded/estimated) — head tilt omitted.",
-        ],
-      },
-      {
-        repNumber: 2,
-        startFrame: 70,
-        bottomFrame: 93,
-        endFrame: 112,
-        startTimeSec: 4.667,
-        bottomTimeSec: 6.2,
-        endTimeSec: 7.467,
-        depthDeltaNorm: -0.049,
-        depthBorderline: true,
-        backAngleStartDeg: 80.5,
-        backAngleBottomDeg: 75.1,
-        backAngleAscentDeg: 76.0,
-        hipAngleBottomDeg: 74.2,
-        kneeAngleBottomDeg: 64.9,
-        backAngleAscentDeltaDeg: 0.9,
-        bottomDwellSec: 0.2,
-        barVerticalDisplacementNorm: 0.279,
-        barHorizontalDriftFootRatio: 0.37,
-        barMidfootOffsetFootRatio: 0.17,
-        kneeForwardOfToeFootRatio: 0.42,
-        heelLiftNorm: null,
-        headTiltDeg: null,
-        bottomLandmarkStatuses: {
-          shoulder: "estimated",
-          hip: "estimated",
-          knee: "estimated",
-          ankle: "observed",
-          heel: "observed",
-          footIndex: "observed",
-          ear: "estimated",
-          nose: "estimated",
-        },
-        barTrackStatus: "observed",
-        uncertainties: [
-          "Shoulder landmark at bottom was estimated (occluded_by_plate) — back and hip angles are approximate.",
-          "Shoulder landmark was estimated at rep start or early ascent — back-angle ascent delta is approximate.",
-          "Anatomical scale collapse detected at bottom (>20% torso/thigh length deviation from standing baseline) — depth and bottom angles cannot be reliably assessed.",
-          "Depth is near parallel; MediaPipe hip/knee joint centers differ slightly from Figure 2-1 shorts-crease and top-of-patella landmarks (borderline).",
-          "Lower-body scale collapse (>20% foot/thigh deviation) at bottom — heel lift omitted.",
-          "Ear or nose landmark was not observed at bottom (occluded/estimated) — head tilt omitted.",
-        ],
-      },
-    ],
-  };
-}
+import { buildCommonSampleMetrics } from "@/lib/eval/__tests__/fixtures";
 
 describe("evaluateRules", () => {
   it("returns cannot_assess honestly for borderline/occluded rules and not_assessable side-view rules", async () => {
@@ -189,7 +67,7 @@ describe("evaluateRules", () => {
     expect(rep2Depth.uncertaintyNote).not.toContain("Shoulder landmark");
     expect(rep2Depth.uncertaintyNote).not.toContain("heel lift omitted");
 
-    // 3. Back angle & hip drive MUST include anatomical scale collapse (explaining hip estimated), NOT depth borderline
+    // 3. Back angle & hip drive MUST include anatomical scale collapse, NOT depth borderline
     for (const ruleId of ["back-angle", "hip-drive"]) {
       const f2 = get(2, ruleId);
       expect(f2.uncertaintyNote).toContain("Anatomical scale collapse");
@@ -198,13 +76,13 @@ describe("evaluateRules", () => {
       expect(f2.uncertaintyNote).not.toContain("heel lift omitted");
     }
 
-    // 4. Eye gaze MUST NOT match "early ascent" or "near parallel" via "ear" substring bug
+    // 4. Eye gaze MUST NOT match "early ascent" or "near parallel"
     const rep2Eye = get(2, "eye-gaze-neck");
     expect(rep2Eye.uncertaintyNote).toContain("Ear or nose landmark");
     expect(rep2Eye.uncertaintyNote).not.toContain("early ascent");
     expect(rep2Eye.uncertaintyNote).not.toContain("Depth is near parallel");
 
-    // 5. Foot balance uses plain-English "heel-lift measurement" (never raw "heelLiftNorm") and excludes torso/depth collapse
+    // 5. Foot balance uses plain-English "heel-lift measurement" (never raw "heelLiftNorm")
     const rep1Foot = get(1, "foot-balance-heels-flat");
     expect(rep1Foot.uncertaintyNote).toContain("heel-lift measurement");
     expect(rep1Foot.uncertaintyNote).not.toContain("heelLiftNorm");

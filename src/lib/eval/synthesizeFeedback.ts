@@ -74,15 +74,15 @@ function estimateCostUsd(
   return Number(cost.toFixed(6));
 }
 
-function buildSystemInstruction(): string {
+function buildSystemInstruction(loadedSkill: LoadedSkill): string {
   return [
-    "You are Replens, a concise, honest barbell-squat form coach.",
-    "You receive pre-computed DETERMINISTIC findings plus a deduplicated ruleReference map from an authoritative manual (Ref pp. 1–35).",
+    `You are Replens, a concise, honest form coach for ${loadedSkill.skill.exercise}.`,
+    `You receive pre-computed DETERMINISTIC findings plus a deduplicated ruleReference map from ${loadedSkill.skill.sourceDocument}.`,
     "HARD RULES:",
     "1. NEVER contradict or alter any finding's lockedStatus (meets_standard | does_not_meet_standard | cannot_assess).",
     "2. Ground EVERY explanation and actionableFeedback strictly in that ruleId's ruleReference (std, cue, cites) and the item's reason/obs/lim.",
     "3. NEVER invent numeric cutoffs or claim a heuristic limit came from the PDF. Refer to heuristic limits explicitly as engineering heuristics.",
-    "4. NEVER add generic squat advice absent from ruleReference.",
+    "4. NEVER add generic exercise advice absent from ruleReference.",
     "5. CRITICAL HONESTY RULE FOR cannot_assess: NEVER tell the user to 'fix', 'improve', 'hit', or 'commit to' a movement standard (such as depth, back angle, or hip drive) as if they failed it when its lockedStatus is cannot_assess. In overallSummary, keyTakeaways, and cannot_assess items, frame unassessed checks strictly as camera-angle, framing, or manual visual-verification guidance—never as form faults.",
     "6. Be terse and high-signal: overallSummary = 2 crisp sentences; keyTakeaways = 2–3 short bullets; graded items = 1–2 concise sentences each; cannot_assess items = 1 crisp sentence for explanation and 1 crisp sentence for actionableFeedback (do not name a specific rep number for shared cannot_assess keys).",
     "7. Cite Ref pages naturally from ruleReference.cites.",
@@ -106,7 +106,7 @@ interface PromptFindingItem {
  *   so multi-rep sets don't waste output tokens generating identical caveats N times.
  * - Video-level non-side-view rules (`repNumber === 0`) are excluded entirely (rendered deterministically at 0 tokens).
  */
-function buildCompactPrompt(
+export function buildCompactPrompt(
   evaluation: DeterministicEvaluation,
   loadedSkill: LoadedSkill,
   perRepFindings: DeterministicFinding[],
@@ -188,9 +188,9 @@ function buildCompactPrompt(
 
 /**
  * Purely deterministic explanation for non-side-view / video-level rules (0 LLM tokens wasted).
- * Grounded 100% in skills/barbell-squat.json sideViewReason, citations, and coachingGuidance.
+ * Grounded 100% in the loaded skill JSON's sideViewReason, citations, and coachingGuidance.
  */
-function buildDeterministicVideoExplanation(f: DeterministicFinding): string {
+export function buildDeterministicVideoExplanation(f: DeterministicFinding): string {
   const primaryCites = f.citations.slice(0, 2).join("; ");
   const reason = f.uncertaintyNote ?? f.deterministicReason;
   return `${reason} (${primaryCites}).`;
@@ -302,7 +302,7 @@ export async function synthesizeFeedback(
   const deterministicOnlyFindings = evaluation.findings.filter((f) => f.repNumber === 0);
 
   const ai = new GoogleGenAI({ apiKey });
-  const systemInstruction = buildSystemInstruction();
+  const systemInstruction = buildSystemInstruction(loadedSkill);
   const { payload, findingToPromptKey, llmItemCount } = buildCompactPrompt(
     evaluation,
     loadedSkill,
@@ -448,7 +448,7 @@ export async function synthesizeFeedback(
       loadedSkill.source === "session_override"
         ? [
             ...evaluation.disclosures,
-            "Session rule override active: evaluation used an in-browser edited copy of skills/barbell-squat.json.",
+            `Session rule override active: evaluation used an in-browser edited copy of skills/${loadedSkill.skill.skillId}.json.`,
           ]
         : evaluation.disclosures,
     findings,

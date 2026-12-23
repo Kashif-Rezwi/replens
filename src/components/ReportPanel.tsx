@@ -10,6 +10,7 @@ import type {
 } from "@/lib/types";
 
 interface ReportPanelProps {
+  skillId?: string;
   report: AssessmentReport | null;
   telemetry: AnalyzeTelemetry | null;
   isAnalyzing: boolean;
@@ -213,16 +214,19 @@ function FindingCard({
             </button>
           </div>
 
-          {finding.timestampSec !== null && (
-            <button
-              type="button"
-              onClick={() => onSeekToTimestamp(finding.timestampSec!)}
-              className="shrink-0 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 font-mono text-[11px] text-sky-300 transition hover:bg-sky-500/20"
-            >
-              Jump to {finding.timestampSec.toFixed(2)}s
-              {finding.frameIndex !== null ? ` · #${finding.frameIndex}` : ""}
-            </button>
-          )}
+          {finding.timestampSec !== null && (() => {
+            const seekSec = finding.timestampSec;
+            return (
+              <button
+                type="button"
+                onClick={() => onSeekToTimestamp(seekSec)}
+                className="shrink-0 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 font-mono text-[11px] text-sky-300 transition hover:bg-sky-500/20"
+              >
+                Jump to {seekSec.toFixed(2)}s
+                {finding.frameIndex !== null ? ` · #${finding.frameIndex}` : ""}
+              </button>
+            );
+          })()}
         </div>
       </div>
 
@@ -272,6 +276,7 @@ function FindingCard({
 }
 
 export function ReportPanel({
+  skillId = "barbell-squat",
   report,
   telemetry,
   isAnalyzing,
@@ -352,6 +357,8 @@ export function ReportPanel({
     };
   }, [report, perRepFindings, nonAssessableVideoFindings]);
 
+  const skillFilePath = `skills/${skillId}.json`;
+
   const handleOpenOverride = async () => {
     const nextOpen = !overrideOpen;
     setOverrideOpen(nextOpen);
@@ -359,10 +366,12 @@ export function ReportPanel({
     if (nextOpen && !overrideText) {
       setOverrideLoading(true);
       try {
-        const res = await fetch("/api/skill", { cache: "no-store" });
+        const res = await fetch(`/api/skill?skillId=${encodeURIComponent(skillId)}`, {
+          cache: "no-store",
+        });
         const data = (await res.json()) as { skill?: unknown; message?: string };
         if (!res.ok || !data.skill) {
-          throw new Error(data.message ?? "Could not load skills/barbell-squat.json");
+          throw new Error(data.message ?? `Could not load ${skillFilePath}`);
         }
         setOverrideText(JSON.stringify(data.skill, null, 2));
       } catch (err) {
@@ -406,7 +415,7 @@ export function ReportPanel({
           <p className="text-xs text-zinc-400">
             Driven live by{" "}
             <code className="rounded bg-zinc-900 px-1 py-0.5 text-zinc-300">
-              skills/barbell-squat.json
+              {skillFilePath}
             </code>
             {telemetry && (
               <>
@@ -454,12 +463,12 @@ export function ReportPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-xs font-semibold text-sky-200">
-                Session Rule Override (skills/barbell-squat.json)
+                Session Rule Override ({skillFilePath})
               </h3>
               <p className="text-[11px] text-zinc-400">
                 Edit a heuristic threshold or{" "}
                 <code className="text-zinc-300">sideView</code> flag here for read-only hosts, or
-                edit <code className="text-zinc-300">skills/barbell-squat.json</code> directly on
+                edit <code className="text-zinc-300">{skillFilePath}</code> directly on
                 disk and click <strong className="text-zinc-200">Re-run with latest rules</strong>.
               </p>
             </div>

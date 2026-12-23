@@ -1,6 +1,6 @@
 # Spec: Replens v1 — Side-View Barbell Squat Analysis MVP
 
-- **Status:** draft (audit fixes applied; awaiting Slice 1 approval + LLM provider confirmation)
+- **Status:** implemented (Slices 1–4 + Pass A/B architecture refactor complete)
 - **Created:** 2026-12-23
 - **Time Box:** ~4–6 hours total (including ~35 min Phase 0 init & audit; ~4.5 h budgeted for Slices 1–5)
 - **Authoritative Source:** `.context/AI_Engineer_Hiring_Assignment.pdf` (gitignored local reference; Assignment brief: combined PDF pp. 1–3; Reference document "The Squat": combined PDF pp. 4–38 = **Ref pp. 1–35**)

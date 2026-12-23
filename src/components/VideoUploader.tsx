@@ -17,6 +17,7 @@ interface VideoUploaderProps {
   progress: PoseTrackingProgress | null;
   error: string | null;
   isProcessing: boolean;
+  exerciseLabel?: string;
 }
 
 function readVideoDuration(objectUrl: string): Promise<number> {
@@ -78,6 +79,7 @@ export function VideoUploader({
   progress,
   error,
   isProcessing,
+  exerciseLabel = "side-view squat",
 }: VideoUploaderProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -171,7 +173,7 @@ export function VideoUploader({
           }}
         />
         <p className="text-base font-medium text-zinc-100">
-          Drop a side-view squat video here, or click to browse
+          Drop a {exerciseLabel} video here, or click to browse
         </p>
         <p className="mt-2 text-sm text-zinc-400">
           Supported: <span className="text-zinc-200">MP4, MOV, WebM</span> · Max{" "}

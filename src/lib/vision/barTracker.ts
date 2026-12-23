@@ -1,4 +1,5 @@
 import type { BarTrackPoint, FrameData, PointStatus } from "@/lib/types";
+import { median3 } from "@/lib/vision/geometry";
 import type { GrayscaleFrame } from "@/lib/vision/poseTracker";
 
 /**
@@ -440,15 +441,6 @@ function trackFrozenTemplateDirection(
       source,
     };
   }
-}
-
-function median3(a: number, b: number, c: number): number {
-  if (a > b) {
-    if (b > c) return b;
-    return a > c ? c : a;
-  }
-  if (a > c) return a;
-  return b > c ? c : b;
 }
 
 /** 3-frame median filter on non-missing bar coordinates to suppress single-frame lateral jitter */

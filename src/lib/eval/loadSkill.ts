@@ -32,6 +32,29 @@ const METRIC_FIELDS = [
   "headTiltDeg",
 ] as const;
 
+const UNCERTAINTY_TOPICS = [
+  "shoulder_bottom",
+  "shoulder_ascent",
+  "upper_scale_collapse",
+  "hip_or_knee_estimated",
+  "bottom_dropout",
+  "ankle_estimated",
+  "depth_borderline",
+  "depth_missing",
+  "foot_anchor",
+  "foot_estimated",
+  "feet_unavailable",
+  "bar_tracking",
+  "heel_collapse",
+  "heel_start",
+  "head_tilt",
+  "other",
+] as const;
+
+export const DEFAULT_SKILL_ID = "barbell-squat";
+const SKILLS_DIR = path.resolve(process.cwd(), "skills");
+const SAFE_SKILL_ID_PATTERN = /^[a-z0-9-]+$/;
+
 export const SkillCitationSchema = z.object({
   refPage: z.number().int().min(1).max(35),
   section: z.string().min(1),
@@ -80,6 +103,7 @@ export const RuleEvaluationSpecSchema = z.object({
   requiresFeetVisible: z.boolean().optional(),
   rejectBorderlineDepth: z.boolean().optional(),
   alwaysIncludeCaveat: z.string().min(1).optional(),
+  uncertaintyTopics: z.array(z.enum(UNCERTAINTY_TOPICS)).optional(),
   engineeringHeuristics: z.array(EngineeringHeuristicSchema),
 });
 
@@ -119,8 +143,6 @@ export interface LoadedSkill {
   source: "disk" | "session_override";
 }
 
-export const DEFAULT_SKILL_PATH = path.join(process.cwd(), "skills", "barbell-squat.json");
-
 export function computeSkillHash(rawJson: string): string {
   return createHash("sha256").update(rawJson, "utf8").digest("hex").slice(0, 12);
 }
@@ -131,11 +153,35 @@ export function formatSkillCitation(citation: SkillCitation): string {
 }
 
 /**
- * Reads skills/barbell-squat.json fresh from disk on every call (never static-imported or cached)
- * so live edits on disk immediately change deterministic evaluation with zero code changes.
+ * Resolves a validated `skillId` strictly inside `<repo>/skills/<skillId>.json`,
+ * preventing directory traversal when future exercises are selected dynamically.
  */
-export async function loadSkillFromDisk(skillPath = DEFAULT_SKILL_PATH): Promise<LoadedSkill> {
-  const rawJson = await readFile(skillPath, "utf8");
+export function resolveSkillFilePath(skillId: string): string {
+  const trimmed = skillId.trim();
+  if (!SAFE_SKILL_ID_PATTERN.test(trimmed)) {
+    throw new Error(
+      `Invalid skillId "${skillId}". Expected lowercase alphanumeric characters and hyphens only.`
+    );
+  }
+  const resolved = path.resolve(SKILLS_DIR, `${trimmed}.json`);
+  if (!resolved.startsWith(`${SKILLS_DIR}${path.sep}`)) {
+    throw new Error(`Resolved skill path escaped skills/ directory for "${skillId}".`);
+  }
+  return resolved;
+}
+
+/**
+ * Reads `skills/<skillId>.json` (or an explicit `.json` file path in tests) fresh from disk
+ * on every call (never static-imported or cached) so live edits immediately alter grading.
+ */
+export async function loadSkillFromDisk(
+  skillIdOrPath: string = DEFAULT_SKILL_ID
+): Promise<LoadedSkill> {
+  const filePath = skillIdOrPath.endsWith(".json")
+    ? skillIdOrPath
+    : resolveSkillFilePath(skillIdOrPath);
+
+  const rawJson = await readFile(filePath, "utf8");
   const parsedJson: unknown = JSON.parse(rawJson);
   const skill = SkillDocumentSchema.parse(parsedJson);
   const skillVersionHash = computeSkillHash(rawJson);
@@ -148,7 +194,7 @@ export async function loadSkillFromDisk(skillPath = DEFAULT_SKILL_PATH): Promise
 }
 
 /**
- * Validates an optional in-session skill override payload (useful for read-only deployments like Vercel).
+ * Validates an optional in-session skill override payload (useful for read-only hosts like Vercel).
  */
 export function validateSkillOverride(rawOverride: unknown): LoadedSkill {
   const parsedJson: unknown =

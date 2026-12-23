@@ -98,7 +98,7 @@ export interface DetectMotionSignals {
 }
 
 export interface GatekeeperResult {
-  exercise: "barbell-squat" | "other" | "none";
+  exercise: string; // e.g. "barbell-squat" | "deadlift" | "other" | "none"
   supported: boolean;
   cameraView: "side" | "front" | "rear" | "oblique" | "unclear";
   suitability: "suitable" | "suitable_with_warnings" | "unsuitable";
@@ -150,6 +150,24 @@ export interface EngineeringHeuristic {
   borderlineMargin?: number; // optional extra margin -> cannot_assess
 }
 
+export type UncertaintyTopic =
+  | "shoulder_bottom"
+  | "shoulder_ascent"
+  | "upper_scale_collapse"
+  | "hip_or_knee_estimated"
+  | "bottom_dropout"
+  | "ankle_estimated"
+  | "depth_borderline"
+  | "depth_missing"
+  | "foot_anchor"
+  | "foot_estimated"
+  | "feet_unavailable"
+  | "bar_tracking"
+  | "heel_collapse"
+  | "heel_start"
+  | "head_tilt"
+  | "other";
+
 export interface RuleEvaluationSpec {
   scope: "per_rep" | "video";
   requiredLandmarks: Array<keyof FrameData["landmarks"]>;
@@ -157,6 +175,7 @@ export interface RuleEvaluationSpec {
   requiresFeetVisible?: boolean;
   rejectBorderlineDepth?: boolean;
   alwaysIncludeCaveat?: string;
+  uncertaintyTopics?: UncertaintyTopic[]; // optional declarative override for future exercise skills
   engineeringHeuristics: EngineeringHeuristic[]; // empty => cannot_assess
 }
 
@@ -188,8 +207,6 @@ export interface SkillDocument {
   excludedNonFormItems: ExcludedNonFormItem[];
   rules: SkillRule[];
 }
-
-export type ExerciseSkill = SkillDocument;
 
 export type FindingStatus = "meets_standard" | "does_not_meet_standard" | "cannot_assess";
 
